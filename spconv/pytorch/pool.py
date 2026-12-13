@@ -62,7 +62,7 @@ class SparseMaxPool(SparseModule):
         self.record_voxel_count = record_voxel_count
         self.dilation = expand_nd(ndim, dilation)
         self.indice_key = indice_key
-        kv = int(np.prod(kernel_size))
+        kv = int(np.prod(self.kernel_size))
         if algo is None:
             # keep in mind that this algorithm is set for Inverse Sparse Conv
             # maxpool itself don't need mask.
@@ -142,12 +142,18 @@ class SparseMaxPool(SparseModule):
         profile_ctx = nullcontext()
         if input._timer is not None and self._sparse_unique_name:
             profile_ctx = input._timer.namespace(self._sparse_unique_name)
+        repeated_rows, repeated_offsets = None, None
+        if self.subm:
+            repeated_rows, repeated_offsets = ops.subm_repeated_rows(features, indices, batch_size,
+                                                                     spatial_shape)
         with profile_ctx:
             if self.algo == ConvAlgo.Native:
+                # the pool's backward does not depend on the order of the pairs; an inverse
+                # convolution that reuses them orders them for its weight gradient
                 outids, indice_pairs, indice_pairs_num = ops.get_indice_pairs(
                     indices, batch_size, spatial_shape, ConvAlgo.Native,
                     self.kernel_size, self.stride, self.padding, self.dilation,
-                    out_padding, False)
+                    out_padding, self.subm, order_pairs=False)
                 if input.benchmark:
                     torch.cuda.synchronize()
                     interval = time.time() - t
@@ -164,12 +170,13 @@ class SparseMaxPool(SparseModule):
                                                  indice_pairs_num,
                                                  spatial_shape,
                                                  out_spatial_shape,
-                                                 is_subm=False,
+                                                 is_subm=self.subm,
                                                  algo=self.algo,
                                                  ksize=self.kernel_size,
                                                  stride=self.stride,
                                                  padding=self.padding,
-                                                 dilation=self.dilation)
+                                                 dilation=self.dilation,
+                                                 pairs_ordered=False)
                         indice_dict[self.indice_key] = indice_data
                     else:
                         raise ValueError(
@@ -178,7 +185,8 @@ class SparseMaxPool(SparseModule):
                 out_features = Fsp.indice_maxpool(features,
                                                   indice_pairs.to(device),
                                                   indice_pairs_num.to(device),
-                                                  outids.shape[0])
+                                                  outids.shape[0], repeated_rows,
+                                                  repeated_offsets)
             else:
                 with input._timer.namespace("gen_pairs"):
                     res = ops.get_indice_pairs_implicit_gemm(
@@ -194,7 +202,8 @@ class SparseMaxPool(SparseModule):
                         subm=self.subm,
                         is_train=(not self.subm) or self.training,
                         alloc=input.thrust_allocator,
-                        timer=input._timer)
+                        timer=input._timer,
+                        return_rows_repeat=True)
                 outids = res[0]
                 num_inds_per_loc = res[1]
                 pair_fwd = res[2]
@@ -222,12 +231,14 @@ class SparseMaxPool(SparseModule):
                         ksize=self.kernel_size,
                         stride=self.stride,
                         padding=self.padding,
-                        dilation=self.dilation)
+                        dilation=self.dilation,
+                        rows_repeat=res[9])
                     msg = f"your indice key {self.indice_key} already exists in this sparse tensor."
                     assert self.indice_key not in indice_dict, msg
                     indice_dict[self.indice_key] = indice_data
                 out_features = Fsp.indice_maxpool_implicit_gemm(
-                    features, pair_fwd, pair_bwd, outids.shape[0])
+                    features, pair_fwd, pair_bwd, outids.shape[0], repeated_rows,
+                    repeated_offsets)
 
         if input.benchmark:
             torch.cuda.synchronize()
@@ -267,10 +278,12 @@ class SparseGlobalMaxOrAvgPool(SparseModule):
         counts_cpu_np = counts_cpu.numpy()
         res_features_list: List[torch.Tensor] = []
         for i in range(input.batch_size):
-            real_inds = out_indices[i, :counts_cpu_np[i]]
+            # the rearrange kernel orders a batch's rows by thread timing: sort them so
+            # the reduction runs in one order
+            real_inds = torch.sort(out_indices[i, :counts_cpu_np[i]]).values
             real_features = input.features[real_inds]
             if self.is_mean:
-                real_features_reduced = torch.mean(real_features, dim=0)[0]
+                real_features_reduced = torch.mean(real_features, dim=0)
             else:
                 real_features_reduced = torch.max(real_features, dim=0)[0]
             res_features_list.append(real_features_reduced)
@@ -314,8 +327,8 @@ class SparseAvgPool(SparseModule):
         self.record_voxel_count = record_voxel_count
         self.dilation = expand_nd(ndim, dilation)
         self.indice_key = indice_key
-        kv = int(np.prod(kernel_size))
-        assert kv <= 32, "avg pool only support implicit-gemm style indice gen with kv <= 32 limit"
+        kv = int(np.prod(self.kernel_size))
+        assert kv <= 128, "avg pool only support implicit-gemm style indice gen with kv <= 128 limit"
         self.algo = ConvAlgo.MaskImplicitGemm
 
     def extra_repr(self):
@@ -372,7 +385,8 @@ class SparseAvgPool(SparseModule):
                     subm=self.subm,
                     is_train=(not self.subm) or self.training,
                     alloc=input.thrust_allocator,
-                    timer=input._timer)
+                    timer=input._timer,
+                    return_rows_repeat=True)
             outids = res[0]
             num_inds_per_loc = res[1]
             pair_fwd = res[2]
@@ -400,7 +414,8 @@ class SparseAvgPool(SparseModule):
                     ksize=self.kernel_size,
                     stride=self.stride,
                     padding=self.padding,
-                    dilation=self.dilation)
+                    dilation=self.dilation,
+                    rows_repeat=res[9])
                 msg = f"your indice key {self.indice_key} already exists in this sparse tensor."
                 assert self.indice_key not in indice_dict, msg
                 indice_dict[self.indice_key] = indice_data

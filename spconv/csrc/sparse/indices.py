@@ -24,6 +24,10 @@ from cumm.conv.params import ConvProblem
 import numpy as np
 
 
+# entries of a dense pair table per thread in count_table_rows_kernel and table_to_pairs_kernel
+TABLE_ITEMS = 4
+
+
 class CudaCommonKernel(pccm.ParameterizedClass):
     # we need to use PClass instead of Class
     # because cuda global function can't be put in class body.
@@ -69,6 +73,155 @@ class CudaCommonKernel(pccm.ParameterizedClass):
         code.raw(f"""
         for (int i : tv::KernelLoopX<int>(size)) {{
             data[i] = max(data[i], val);
+        }}
+        """)
+        return code
+
+    @pccm.cuda.cuda_global_function
+    def pairs_to_table_kernel(self):
+        code = pccm.FunctionCode()
+        code.targ("T")
+        code.arg("table", "T*")  # [kv, num_out], -1 where a list reads nothing for an output
+        code.arg("pairs", "const T*")  # [2, kv, pair_size] Native lists
+        code.arg("num_per_loc", "const T*")  # [kv]
+        code.arg("pair_size", "int")
+        code.arg("num_out", "int")
+        code.arg("kv", "int")
+        code.raw(f"""
+        // a list names an output at most once; an invalid output is left out, which
+        // count_table_rows_kernel reports
+        int filter_offset = blockIdx.y;
+        int count = min(int(num_per_loc[filter_offset]), pair_size);
+        auto pairs_in = pairs + int64_t(filter_offset) * pair_size;
+        auto pairs_out = pairs + int64_t(kv + filter_offset) * pair_size;
+        auto table_filter = table + int64_t(filter_offset) * num_out;
+        for (int j : tv::KernelLoopX<int>(count)) {{
+            T out = pairs_out[j];
+            if (out >= 0 && out < num_out){{
+                table_filter[out] = pairs_in[j];
+            }}
+        }}
+        """)
+        return code
+
+    @pccm.cuda.cuda_global_function
+    def count_table_rows_kernel(self):
+        code = pccm.FunctionCode()
+        code.targ("T")
+        code.arg("block_counts", "T*")  # [kv, num_blocks] valid entries per block of a row
+        code.arg("table", "const T*")  # [kv, num_out], see pairs_to_table_kernel
+        code.arg("num_out", "int")
+        code.arg("num_blocks", "int")
+        code.raw(f"""
+        // a block covers {TABLE_ITEMS} * blockDim.x entries of row blockIdx.y
+        auto row = table + int64_t(blockIdx.y) * num_out;
+        int begin = blockIdx.x * {TABLE_ITEMS} * blockDim.x;
+        int count = 0;
+        for (int k = 0; k < {TABLE_ITEMS}; ++k){{
+            int out = begin + k * blockDim.x + threadIdx.x;
+            count += __syncthreads_count(out < num_out && row[out] >= 0);
+        }}
+        if (threadIdx.x == 0){{
+            block_counts[int64_t(blockIdx.y) * num_blocks + blockIdx.x] = count;
+        }}
+        """)
+        return code
+
+    @pccm.cuda.cuda_global_function
+    def scan_table_rows_kernel(self):
+        code = pccm.FunctionCode()
+        code.targ("T")
+        code.arg("block_counts", "T*")  # [kv, num_blocks], exclusive prefix sums in place
+        code.arg("invalid", "T*")  # [1] set when a row does not hold its list's pair count
+        code.arg("num_per_loc", "const T*")  # [kv]
+        code.arg("pair_size", "int")
+        code.arg("num_blocks", "int")
+        code.raw(f"""
+        // one block of 1024 threads per row
+        __shared__ T warp_sums[32];
+        auto counts = block_counts + int64_t(blockIdx.x) * num_blocks;
+        int lane = threadIdx.x % 32;
+        int warp = threadIdx.x / 32;
+        T carry = 0;
+        for (int base = 0; base < num_blocks; base += blockDim.x){{
+            int i = base + threadIdx.x;
+            T value = i < num_blocks ? counts[i] : T(0);
+            T inclusive = value;
+            for (int d = 1; d < 32; d *= 2){{
+                T other = __shfl_up_sync(0xffffffff, inclusive, d);
+                if (lane >= d){{
+                    inclusive += other;
+                }}
+            }}
+            if (lane == 31){{
+                warp_sums[warp] = inclusive;
+            }}
+            __syncthreads();
+            if (warp == 0){{
+                T sum = warp_sums[lane];
+                for (int d = 1; d < 32; d *= 2){{
+                    T other = __shfl_up_sync(0xffffffff, sum, d);
+                    if (lane >= d){{
+                        sum += other;
+                    }}
+                }}
+                warp_sums[lane] = sum;
+            }}
+            __syncthreads();
+            if (i < num_blocks){{
+                counts[i] = carry + (warp > 0 ? warp_sums[warp - 1] : 0) + inclusive - value;
+            }}
+            carry += warp_sums[31];
+            __syncthreads();
+        }}
+        if (threadIdx.x == 0 && carry != min(num_per_loc[blockIdx.x], T(pair_size))){{
+            invalid[0] = 1;
+        }}
+        """)
+        return code
+
+    @pccm.cuda.cuda_global_function
+    def table_to_pairs_kernel(self):
+        code = pccm.FunctionCode()
+        code.targ("T")
+        code.arg("pairs", "T*")  # [2, kv, pair_size] Native lists
+        code.arg("table", "const T*")  # [kv, num_out], see pairs_to_table_kernel
+        code.arg("block_offsets", "const T*")  # [kv, num_blocks] from scan_table_rows_kernel
+        code.arg("pair_size", "int")
+        code.arg("num_out", "int")
+        code.arg("num_blocks", "int")
+        code.arg("kv", "int")
+        code.raw(f"""
+        // the valid entries of every row in ascending output order; blocks of 256 threads
+        __shared__ int warp_counts[8];
+        auto row = table + int64_t(blockIdx.y) * num_out;
+        auto pairs_in = pairs + int64_t(blockIdx.y) * pair_size;
+        auto pairs_out = pairs + int64_t(kv + blockIdx.y) * pair_size;
+        T position = block_offsets[int64_t(blockIdx.y) * num_blocks + blockIdx.x];
+        int lane = threadIdx.x % 32;
+        int warp = threadIdx.x / 32;
+        int begin = blockIdx.x * {TABLE_ITEMS} * blockDim.x;
+        for (int k = 0; k < {TABLE_ITEMS}; ++k){{
+            int out = begin + k * blockDim.x + threadIdx.x;
+            T in = out < num_out ? row[out] : T(-1);
+            unsigned valid = __ballot_sync(0xffffffff, in >= 0);
+            if (lane == 0){{
+                warp_counts[warp] = __popc(valid);
+            }}
+            __syncthreads();
+            int before = 0;
+            int total = 0;
+            for (int w = 0; w < 8; ++w){{
+                before += w < warp ? warp_counts[w] : 0;
+                total += warp_counts[w];
+            }}
+            if (in >= 0){{
+                T j = position + before + __popc(valid & ((1u << lane) - 1));
+                pairs_in[j] = in;
+                pairs_out[j] = T(out);
+            }}
+            position += total;
+            __syncthreads();
         }}
         """)
         return code
@@ -287,6 +440,9 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
         self.dtype_indices_uniq = dtype_indices
 
         assert dtype_indices == dtypes.int32 or dtype_indices == dtypes.int64
+        # empty index slots hold -1, the largest unsigned value: an unsigned atomicMin
+        # keeps the smallest row that reaches a slot
+        self.unsigned_indices = "unsigned int" if dtype_indices == dtypes.int32 else "unsigned long long"
 
     @pccm.cuda.cuda_global_function
     def calc_conv_indices_stage1(self):
@@ -306,6 +462,7 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
 
         code.arg("RS", "int")
         code.arg("transposed", "bool")
+        code.arg("row_is_representative", "const int*")  # [N] or nullptr
 
         code.raw(f"""
         int filter_offset = blockIdx.y;
@@ -313,6 +470,10 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
         // int indices_pair_size_mul_RS = indices_pair_size * RS;
         int filter_offset_mul_indices_pair_size = filter_offset * indices_pair_size;
         for (int i : tv::KernelLoopX<int>(num_indices_in)) {{
+            // only a voxel's representative (its smallest row) feeds the outputs
+            if (row_is_representative != nullptr && row_is_representative[i] == 0){{
+                continue;
+            }}
             tv::array<int, {self.ndim + 1}> npq_offset;
             bool valid;
             if (transposed){{
@@ -415,6 +576,32 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
         return code
 
     @pccm.cuda.cuda_global_function
+    def assign_out_indices_by_rank(self):
+        code = pccm.FunctionCode()
+        code.targ("TTable")
+        code.targ("TLayoutNPQ")
+        code.arg("table", f"TTable")
+        code.arg("indices_out", f"int*")  # [num_valid, ndim + 1]
+        code.arg("sorted_keys", f"const typename TTable::key_type*")  # [num_keys], ascending
+        code.arg("layout_npq", f"TLayoutNPQ")
+        code.arg("num_keys", f"int")
+        code.arg("num_valid", f"int")
+        code.raw(f"""
+        // output index = rank of the output's key; keys past num_valid (bounded output) get -1
+        for (int i : tv::KernelLoopX<int>(num_keys)) {{
+            typename TTable::key_type key = sorted_keys[i];
+            auto table_offset = table.lookup_offset(key);
+            if (table_offset != -1){{
+                table.value_ptr()[table_offset] = i < num_valid ? i : -1;
+            }}
+            if (i < num_valid){{
+                layout_npq.inverse(key, indices_out + {self.ndim + 1} * i);
+            }}
+        }}
+        """)
+        return code
+
+    @pccm.cuda.cuda_global_function
     def assign_out_indices(self):
         code = pccm.FunctionCode()
         code.targ("T")
@@ -445,7 +632,7 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
         auto indice_pairs_out_part_filter = indice_pairs_out_part + filter_offset * indices_pair_size;
         auto indice_pairs_uniq_before_sort_filter = indice_pairs_uniq_before_sort + filter_offset * indices_pair_size;
         for (int i : tv::KernelLoopX<int>(num_indices_in)) {{
-            {self.dtype_indices} output_coord_offset = indice_pairs_uniq_before_sort_filter[i];
+            auto output_coord_offset = indice_pairs_uniq_before_sort_filter[i];
             if (output_coord_offset != std::numeric_limits<typename TTable::key_type>::max()){{
                 auto table_offset = table.lookup_offset(output_coord_offset);
                 if (table_offset != -1){{
@@ -485,7 +672,7 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
         auto indice_pairs_uniq_before_sort_filter = indice_pairs_uniq_before_sort + filter_offset * indices_pair_size;
 
         for (int i : tv::KernelLoopX<int>(num_indices_in)) {{
-            {self.dtype_indices} output_coord_offset = indice_pairs_uniq_before_sort_filter[i];
+            auto output_coord_offset = indice_pairs_uniq_before_sort_filter[i];
             if (output_coord_offset != std::numeric_limits<typename TTable::key_type>::max()){{
                 auto table_offset = table.lookup_offset(output_coord_offset);
                 if (table_offset != -1){{
@@ -615,6 +802,7 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
         code.arg("num_indices_in", "int")
         code.arg("num_indices_out", "int")
         code.arg("mask_int_count", "int")
+        code.arg("repeated", "int*")  # [1] or nullptr: set when rows of one input voxel meet
 
         code.raw(f"""
         int filter_offset = blockIdx.y;
@@ -638,7 +826,11 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
                     if (valid){{
                         atomicOr(mask_fwd + output_index * mask_int_count + filter_pointer_offset, filter_mask_fwd);
                         // atomicOr(mask_bwd + input_index, filter_mask_bwd);
-                        indice_pairs_fwd_filter[output_index] = input_index;
+                        // only rows of one input voxel reach the same slot: keep the smallest
+                        unsigned int previous = atomicMin(reinterpret_cast<unsigned int*>(indice_pairs_fwd_filter + output_index), static_cast<unsigned int>(input_index));
+                        if (repeated != nullptr && previous != 0xffffffffu){{
+                            repeated[0] = 1;
+                        }}
                         if (indice_pairs_bwd != nullptr){{
                             indice_pairs_bwd_filter[input_index] = output_index;
                         }}
@@ -652,20 +844,31 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
     @pccm.cuda.cuda_global_function
     def calc_conv_indices_stage2_mask_output(self):
         code = pccm.FunctionCode()
+        code.arg("indice_pairs_fwd", f"const int*")  # [kernelProd, num_indices_out], out -> inp
         code.arg("indice_pairs_bwd",
                  f"int*")  # [kernelProd, MaxSize], out -> inp
         code.arg("mask_bwd", f"uint32_t*")  # [kernelProd]
 
         code.arg("num_indices_in", "int")
+        code.arg("num_indices_out", "int")
         code.arg("kv", "int")
         code.arg("mask_int_count", "int")
+        code.arg("repeated", "const int*")  # [1] from calc_conv_indices_stage2_mask, or nullptr
 
         code.raw(f"""
+        bool rows_repeat = repeated == nullptr || repeated[0] != 0;
         for (int input_index : tv::KernelLoopX<int>(num_indices_in)) {{
             for (int mask_offset = 0; mask_offset < mask_int_count; ++mask_offset){{
                 uint32_t mask = 0;
                 for (int filter_offset = mask_offset * 32; filter_offset < mask_offset * 32 +  32 && filter_offset < kv; ++filter_offset){{
-                    auto val = indice_pairs_bwd[filter_offset * num_indices_in + input_index];
+                    auto bwd = indice_pairs_bwd + filter_offset * num_indices_in + input_index;
+                    auto val = *bwd;
+                    // the forward slots keep a voxel's representative only: drop the backward
+                    // pairs of the voxel's other rows, which the forward never reads
+                    if (rows_repeat && val >= 0 && indice_pairs_fwd[int64_t(filter_offset) * num_indices_out + val] != input_index){{
+                        *bwd = -1;
+                        val = -1;
+                    }}
                     mask |= (val != -1) << (filter_offset % 32);
                 }}
                 mask_bwd[input_index * mask_int_count + mask_offset] = mask;
@@ -712,7 +915,7 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
                     bool valid = CheckValueValid ? output_index >= 0 : true;
                     if (valid){{
                         atomicOr(mask_fwd + output_index * mask_int_count + filter_pointer_offset, filter_mask_fwd);
-                        indice_pairs_fwd_filter[output_index] = input_index;
+                        atomicMin(reinterpret_cast<unsigned int*>(indice_pairs_fwd_filter + output_index), static_cast<unsigned int>(input_index));
                     }}
                 }}
             }}
@@ -734,10 +937,83 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
         code.arg("num_indices", "int")
 
         code.raw(f"""
+        // the rows of a voxel share its slot, which keeps the smallest row (the voxel's
+        // representative); the value slots must hold -1 before this kernel runs
         for (int i : tv::KernelLoopX<int>(num_indices)) {{
-            table.insert(layout_npq(indices_in + i * {self.ndim + 1}), i);
+            table.insert_custom_value(layout_npq(indices_in + i * {self.ndim + 1}),
+                [](typename TTable::mapped_type* slot, typename TTable::mapped_type row){{
+                    atomicMin(reinterpret_cast<{self.unsigned_indices}*>(slot), static_cast<{self.unsigned_indices}>(row));
+                }}, typename TTable::mapped_type(i));
         }}
         """)
+        return code
+
+    @pccm.cuda.cuda_global_function
+    def mark_representative_rows(self):
+        code = pccm.FunctionCode()
+        code.targ("TTable")
+        code.targ("TLayoutNPQ")
+        code.arg("table", f"TTable")  # voxel -> smallest row, see build_subm_conv_hash_table
+        code.arg("indices_in", f"const int*")  # [N, ndim + 1]
+        code.arg("layout_npq", f"TLayoutNPQ")
+        code.arg("row_is_representative", f"int*")  # [N]
+        code.arg("num_indices", "int")
+        code.raw(f"""
+        for (int i : tv::KernelLoopX<int>(num_indices)) {{
+            typename TTable::key_type key = layout_npq(indices_in + i * {self.ndim + 1});
+            auto table_offset = table.lookup_offset(key);
+            row_is_representative[i] = int(table_offset != -1 && table.value_ptr()[table_offset] == i);
+        }}
+        """)
+        return code
+
+    @pccm.cuda.static_function
+    def generate_representative_rows(self):
+        code = pccm.FunctionCode()
+        code.arg("indices, hashdata_k, hashdata_v, row_is_representative", "tv::Tensor")
+        code.arg("batch_size", "int")
+        code.arg("input_dims", f"tv::array<int, {self.ndim}>")
+        code.arg("stream_int", f"std::uintptr_t", "0")
+        code.raw(f"""
+        // row_is_representative[i] = 1 if row i is the smallest row of its voxel
+        int num_act_in = indices.dim(0);
+        auto custream = reinterpret_cast<cudaStream_t>(stream_int);
+        TV_ASSERT_RT_ERR(row_is_representative.dtype() == tv::int32 && row_is_representative.dim(0) == num_act_in,
+            "row_is_representative must be int32 [num_act_in]");
+        TV_ASSERT_RT_ERR(hashdata_k.dim(0) >= num_act_in && hashdata_v.dim(0) >= hashdata_k.dim(0), "hash size not enough");
+        tv::array<int, {self.ndim}> ones, zeros;
+        for (int i = 0; i < {self.ndim}; ++i){{
+            ones[i] = 1;
+            zeros[i] = 0;
+        }}
+        // the layout of the input grid
+        ConvProblem problem(batch_size, 1, 1, input_dims, input_dims, ones, zeros, ones, ones);
+        bool use_int32 = problem.check_npq_not_overflow();
+        tv::cuda::Launch launcher_rows(num_act_in, custream);
+        tv::cuda::Launch launcher_hash_v(hashdata_k.dim(0), custream);
+        """)
+        for x in codeops.dispatch_ints(code, [0, 1], "int(use_int32)"):
+            loc_type = "ConvLocIter" if x == 1 else "ConvLocIter64"
+            code.raw(f"""
+            {loc_type} loc_iter(problem);
+            tv::dispatch<int32_t, int64_t>(hashdata_k.dtype(), [&](auto I){{
+                using V = {self.dtype_indices};
+                using K = TV_DECLTYPE(I);
+                TV_ASSERT_RT_ERR(input_dims.op<tv::arrayops::prod>() < std::numeric_limits<K>::max(),
+                    "kernel volume must smaller than max value of K");
+                using table_t =
+                    tv::hash::LinearHashTableSplit<K, V, tv::hash::Murmur3Hash<K>,
+                                                tv::hash::default_empty_key_v<K>, false>;
+                table_t hash = table_t(hashdata_k.data_ptr<K>(), hashdata_v.data_ptr<V>(), hashdata_k.dim(0));
+                tv::hash::clear_map_split(hash, custream);
+                // value slots start at -1: build_subm_conv_hash_table keeps the smallest row
+                launcher_hash_v(cudakers::fill_kernel<V>, hashdata_v.data_ptr<V>(), V(-1), int(hashdata_k.dim(0)));
+                launcher_rows(build_subm_conv_hash_table<table_t, std::decay_t<decltype(loc_iter.layout_npq)>>, hash,
+                    indices.data_ptr<const int>(), loc_iter.layout_npq, num_act_in);
+                launcher_rows(mark_representative_rows<table_t, std::decay_t<decltype(loc_iter.layout_npq)>>, hash,
+                    indices.data_ptr<const int>(), loc_iter.layout_npq, row_is_representative.data_ptr<int>(), num_act_in);
+            }});
+            """)
         return code
 
     @pccm.cuda.cuda_global_function
@@ -776,26 +1052,35 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
         int indices_pair_size_mul_RS = indices_pair_size * RS;
         int filter_offset_mul_indices_pair_size = filter_offset * indices_pair_size;
 
-        int filter_offset_mul_indices_pair_size_1 = (RS - 1 - filter_offset) * indices_pair_size;
+        int filter_offset_1 = RS - 1 - filter_offset;
+        int filter_offset_mul_indices_pair_size_1 = filter_offset_1 * indices_pair_size;
         if (filter_offset == (RS / 2)){{
             for (int i : tv::KernelLoopX<int>(num_indices_in)) {{
                 indice_pairs[filter_offset_mul_indices_pair_size + i] = i;
                 indice_pairs[indices_pair_size_mul_RS + filter_offset_mul_indices_pair_size + i] = i;
             }}
         }} else {{
+            // Every list keeps its own count. A voxel's representative row feeds its
+            // neighbours (list f) and gathers from them (list RS - 1 - f); a row that
+            // repeats the voxel only gathers. No two pairs of a list share an output row.
             for (int i : tv::KernelLoopX<int>(num_indices_in)) {{
                 tv::array<int, {self.ndim + 1}> npq_offset;
                 if (loc_iter.query_npq_no_stride(indices_in + i * {self.ndim + 1}, npq_offset)){{
                     auto offset = loc_iter.layout_npq(npq_offset);
-                    // auto item = table.lookup(offset); // performance bound
                     auto table_offset = table.lookup_offset(offset); // performance bound
                     if (table_offset != -1){{
                         auto v = table.value_ptr()[table_offset];
-                        int old_num = tv::cuda::atomicAggInc(indice_num_per_loc + filter_offset);
-                        indice_pairs[filter_offset_mul_indices_pair_size + old_num] = i;
-                        indice_pairs[indices_pair_size_mul_RS + filter_offset_mul_indices_pair_size + old_num] = v;
-                        indice_pairs[filter_offset_mul_indices_pair_size_1 + old_num] = v;
-                        indice_pairs[indices_pair_size_mul_RS + filter_offset_mul_indices_pair_size_1 + old_num] = i;
+                        auto self_key = loc_iter.layout_npq(indices_in + i * {self.ndim + 1});
+                        auto self_offset = table.lookup_offset(self_key);
+                        bool is_representative = self_offset != -1 && table.value_ptr()[self_offset] == i;
+                        if (is_representative){{
+                            int old_num = tv::cuda::atomicAggInc(indice_num_per_loc + filter_offset);
+                            indice_pairs[filter_offset_mul_indices_pair_size + old_num] = i;
+                            indice_pairs[indices_pair_size_mul_RS + filter_offset_mul_indices_pair_size + old_num] = v;
+                        }}
+                        int old_num_1 = tv::cuda::atomicAggInc(indice_num_per_loc + filter_offset_1);
+                        indice_pairs[filter_offset_mul_indices_pair_size_1 + old_num_1] = v;
+                        indice_pairs[indices_pair_size_mul_RS + filter_offset_mul_indices_pair_size_1 + old_num_1] = i;
                     }}
                 }}
             }}
@@ -858,13 +1143,19 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
                         atomicOr(mask + input_index * mask_int_count + filter_mask_in_offset, filter_mask_in);
                         // for this output, we set correct input idx.
                         indice_pairs[filter_offset_mul_indices_pair_size + output_index] = input_index;
+                        // the rows of a voxel reach the slots of input_index: keep the smallest
                         if (is_train){{
-                            indice_pairs[indices_pair_size_mul_RS + filter_offset_mul_indices_pair_size + input_index] = output_index;
+                            atomicMin(reinterpret_cast<{self.unsigned_indices}*>(indice_pairs + indices_pair_size_mul_RS + filter_offset_mul_indices_pair_size + input_index), static_cast<{self.unsigned_indices}>(output_index));
                         }}
                         // the output in "input location" connect this output idx in another location.
-                        indice_pairs[filter_offset_mul_indices_pair_size_1 + input_index] = output_index;
+                        atomicMin(reinterpret_cast<{self.unsigned_indices}*>(indice_pairs + filter_offset_mul_indices_pair_size_1 + input_index), static_cast<{self.unsigned_indices}>(output_index));
                         if (is_train){{
-                            indice_pairs[indices_pair_size_mul_RS + filter_offset_mul_indices_pair_size_1 + output_index] = input_index;
+                            // the mirrored forward slot above reads only this voxel's representative
+                            auto self_key = loc_iter.layout_npq(indices_in + output_index * {self.ndim + 1});
+                            auto self_offset = table.lookup_offset(self_key);
+                            if (self_offset != -1 && table.value_ptr()[self_offset] == output_index){{
+                                indice_pairs[indices_pair_size_mul_RS + filter_offset_mul_indices_pair_size_1 + output_index] = input_index;
+                            }}
                         }}
                     }}
                 }}
@@ -926,10 +1217,15 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
                         // for this output, we set correct input idx.
                         indice_pairs[filter_offset_mul_indices_pair_size + output_index] = input_index;
                         // the output in "input location" connect this output idx in another location.
-                        indice_pairs[filter_offset_mul_indices_pair_size_1 + input_index] = output_index;
+                        // see calc_subm_conv_indices_mask
+                        atomicMin(reinterpret_cast<{self.unsigned_indices}*>(indice_pairs + filter_offset_mul_indices_pair_size_1 + input_index), static_cast<{self.unsigned_indices}>(output_index));
                         if (is_train){{
-                            indice_ptr_inv[filter_offset_mul_indices_pair_size + input_index] = output_index;
-                            indice_ptr_inv[filter_offset_mul_indices_pair_size_1 + output_index] = input_index;
+                            atomicMin(reinterpret_cast<{self.unsigned_indices}*>(indice_ptr_inv + filter_offset_mul_indices_pair_size + input_index), static_cast<{self.unsigned_indices}>(output_index));
+                            auto self_key = loc_iter.layout_npq(indices_in + output_index * {self.ndim + 1});
+                            auto self_offset = table.lookup_offset(self_key);
+                            if (self_offset != -1 && table.value_ptr()[self_offset] == output_index){{
+                                indice_ptr_inv[filter_offset_mul_indices_pair_size_1 + output_index] = input_index;
+                            }}
                         }}
                     }}
                 }}
@@ -951,6 +1247,10 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
         code.arg("transposed", f"bool", "false")
 
         code.arg("stream_int", f"std::uintptr_t", "0")
+        # [num_act_in] int32, nonzero for the representative row of every input voxel (see
+        # generate_representative_rows); empty: every row feeds the outputs
+        code.arg("row_is_representative", "tv::Tensor", "tv::Tensor()",
+                 "cumm.tensorview.Tensor = Tensor()")
 
         code.raw(f"""
         // TODO stream
@@ -958,6 +1258,9 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
         int kv = ksize.op<tv::arrayops::prod>();
         
         TV_ASSERT_RT_ERR(kv == indice_pairs.dim(1), "error");
+        TV_ASSERT_RT_ERR(row_is_representative.empty() || (row_is_representative.dtype() == tv::int32 &&
+            row_is_representative.dim(0) == indices.dim(0)), "row_is_representative must be int32 [num_act_in]");
+        const int* row_is_representative_ptr = row_is_representative.empty() ? nullptr : row_is_representative.data_ptr<const int>();
 
         // indice_pairs: [2, kv, num_act_in]
         // indice_pairs_uniq: [num_act_in * kv + 1]
@@ -989,7 +1292,7 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
                 launcher_num_act_in(calc_conv_indices_stage1<T, {loc_type}>, loc_iter, indices.data_ptr<const int>(), 
                     indice_pairs.data_ptr<{self.dtype_indices}>(), 
                     indice_pairs_uniq.data_ptr<T>(), indice_num_per_loc.data_ptr<int>(), indices.dim(0),
-                    indice_pairs.dim(2), kv, transposed);
+                    indice_pairs.dim(2), kv, transposed, row_is_representative_ptr);
             }});
             """)
         return code  # .ret("int")
@@ -1255,6 +1558,8 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
                  f"tv::array<int, {self.ndim}>")
         code.arg("transposed", f"bool", "false")
         code.arg("stream_int", f"std::uintptr_t", "0")
+        # [1] int32 zeros or empty: set when input rows that share a voxel meet in a slot
+        code.arg("repeated", "tv::Tensor", "tv::Tensor()")
 
         code.raw(f"""
         auto custream = reinterpret_cast<cudaStream_t>(stream_int);
@@ -1328,17 +1633,18 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
                     """)
             code.raw(f"""
             if (!mask_bwd.empty()){{
+                int* repeated_ptr = repeated.empty() ? nullptr : repeated.data_ptr<int>();
                 launcher_num_act_in(calc_conv_indices_stage2_mask<table_t, {pccm.literal(is_direct_table)}>, hash, 
                     indice_pairs_fwd.data_ptr<int>(), indice_pairs_bwd.data_ptr<int>(), 
                     indice_pairs_uniq_before_sort.data_ptr<K>(),
                     mask_fwd.data_ptr<uint32_t>(), mask_bwd.data_ptr<uint32_t>(),
                     num_act_in, indice_pairs_fwd.dim(1),
-                    mask_int_count);
+                    mask_int_count, repeated_ptr);
                 launcher_num_act_in_no_y(calc_conv_indices_stage2_mask_output, 
-                    indice_pairs_bwd.data_ptr<int>(), 
+                    indice_pairs_fwd.data_ptr<const int>(), indice_pairs_bwd.data_ptr<int>(),
                     mask_bwd.data_ptr<uint32_t>(),
-                    num_act_in, kv,
-                    mask_int_count);
+                    num_act_in, indice_pairs_fwd.dim(1), kv,
+                    mask_int_count, repeated_ptr);
                 if (mask_fwd.dim(0) == 2){{
                     mask_fwd[1].copy_(mask_fwd[0], ctx);
                 }}
@@ -1469,6 +1775,14 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
                  f"tv::array<int, {self.ndim}>")
 
         code.arg("stream_int", f"std::uintptr_t", "0")
+        # the direct table and the number of unique output keys at the front of
+        # out_indices_offset, sorted ascending by the caller: the table's values are
+        # reassigned to the keys' ranks, so the output order follows the keys
+        code.arg("hashdata_k", "tv::Tensor", "tv::Tensor()",
+                 "cumm.tensorview.Tensor = Tensor()")
+        code.arg("hashdata_v", "tv::Tensor", "tv::Tensor()",
+                 "cumm.tensorview.Tensor = Tensor()")
+        code.arg("num_unique", "int", "-1")
         code.raw(f"""
         auto custream = reinterpret_cast<cudaStream_t>(stream_int);
         tv::cuda::Launch lanucher_build_hash(out_inds.dim(0), custream);
@@ -1478,6 +1792,30 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
 
         auto tvctx = tv::Context();
         tvctx.set_cuda_stream(reinterpret_cast<cudaStream_t>(stream_int));
+        if (!hashdata_k.empty()){{
+            TV_ASSERT_RT_ERR(num_unique >= out_inds.dim(0) && out_indices_offset.dim(0) >= num_unique, "error");
+            TV_ASSERT_RT_ERR(hashdata_k.dtype() == out_indices_offset.dtype(), "error");
+            tv::cuda::Launch launcher_keys(num_unique, custream);
+        """)
+        for x in codeops.dispatch_ints(code, [0, 1], "int(use_int32)"):
+            loc_type = "ConvLocIter" if x == 1 else "ConvLocIter64"
+            code.raw(f"""
+            {loc_type} loc_iter(problem);
+            tv::dispatch<int32_t, int64_t>(hashdata_k.dtype(), [&](auto I){{
+                using V = {self.dtype_indices};
+                using K = TV_DECLTYPE(I);
+                using table_t =
+                    tv::hash::LinearHashTableSplit<K, V, tv::hash::Murmur3Hash<K>,
+                                                tv::hash::default_empty_key_v<K>, false>;
+                table_t table = table_t(hashdata_k.data_ptr<K>(), hashdata_v.data_ptr<V>(), hashdata_k.dim(0));
+                launcher_keys(assign_out_indices_by_rank<table_t, std::decay_t<decltype(loc_iter.layout_npq)>>, table,
+                    out_inds.data_ptr<int>(), out_indices_offset.data_ptr<const K>(),
+                    loc_iter.layout_npq, num_unique, int(out_inds.dim(0)));
+            }});
+            """)
+        code.raw(f"""
+            return;
+        }}
         """)
         for x in codeops.dispatch_ints(code, [0, 1], "int(use_int32)"):
             loc_type = "ConvLocIter" if x == 1 else "ConvLocIter64"
@@ -1551,6 +1889,10 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
                 TV_ASSERT_RT_ERR(hashdata_k.dim(0) >= num_act_in_real, "hash size not enough");
                 table_t hash = table_t(hashdata_k.data_ptr<K>(), hashdata_v.data_ptr<V>(), hashdata_k.dim(0));
                 tv::hash::clear_map_split(hash, custream);
+                // value slots start at -1 for build_subm_conv_hash_table
+                TV_ASSERT_RT_ERR(hashdata_v.dim(0) >= hashdata_k.dim(0), "hash value storage smaller than key storage");
+                tv::cuda::Launch lanucher_fill_hash_v(hashdata_k.dim(0), custream);
+                lanucher_fill_hash_v(cudakers::fill_kernel<V>, hashdata_v.data_ptr<V>(), V(-1), int(hashdata_k.dim(0)));
                 lanucher_build_hash(build_subm_conv_hash_table<table_t, std::decay_t<decltype(loc_iter.layout_npq)>>, hash, indices.data_ptr<const int>(),
                     loc_iter.layout_npq, num_act_in_real);
                 if (!indice_pair_mask.empty()){{
@@ -1591,6 +1933,9 @@ class SparseConvIndicesKernel(pccm.ParameterizedClass):
                     launcher_num_act_in(calc_subm_conv_indices<table_t, {loc_type}>, loc_iter, hash, indices.data_ptr<const int>(), 
                         indice_pairs.data_ptr<int>(), 
                         indice_num_per_loc.data_ptr<int>(), indices.dim(0), indice_pairs.dim(2), kv);
+                    // the centre list pairs every row with itself; subm max pooling reads its count
+                    tv::cuda::Launch lanucher_center(1, custream);
+                    lanucher_center(cudakers::fill_kernel<int>, indice_num_per_loc.data_ptr<int>() + kv / 2, int(indices.dim(0)), 1);
                 }}
             }});
         return indices.dim(0);
@@ -1652,8 +1997,6 @@ class SparseConvIndicesCPU(pccm.ParameterizedClass):
             padding[i] = (ksize[i] / 2) * dilation[i];
         }}
         int kv = ksize.op<tv::arrayops::prod>();
-        TV_ASSERT_RT_ERR(input_dims.op<tv::arrayops::prod>() < std::numeric_limits<{self.dtype_indices}>::max(), 
-            "kernel volume must smaller than max value of {self.dtype_indices}");
         ConvProblem problem(batch_size, 1, 1, input_dims, input_dims, ksize, padding, stride, dilation);
         bool use_int32 = problem.check_npq_not_overflow();
         """)
@@ -1664,11 +2007,12 @@ class SparseConvIndicesCPU(pccm.ParameterizedClass):
             int indices_pair_size = indice_pairs.dim(2);
             int indices_pair_size_mul_RS = indices_pair_size * kv;
             auto indice_pairs_ptr = indice_pairs.data_ptr<{self.dtype_indices}>();
-            std::unordered_map<{self.dtype_indices}, {self.dtype_indices}> hash;
+            // voxel keys need 64 bits on grids of more than 2^31 cells
+            std::unordered_map<int64_t, {self.dtype_indices}> hash;
             auto indices_ptr = indices.data_ptr<const {self.dtype_indices}>();
             int indice_in_num = indices.dim(0);
             for (int i = 0; i < indice_in_num; ++i){{
-                {self.dtype_indices} index = loc_iter.layout_npq(indices_ptr);
+                int64_t index = loc_iter.layout_npq(indices_ptr);
                 hash.insert({{index, i}});
                 indices_ptr += {self.ndim + 1};
             }}
@@ -1680,20 +2024,28 @@ class SparseConvIndicesCPU(pccm.ParameterizedClass):
                         indice_pairs_ptr[filter_offset_mul_indices_pair_size + i] = i;
                         indice_pairs_ptr[indices_pair_size_mul_RS + filter_offset_mul_indices_pair_size + i] = i;
                     }}
+                    // see generate_subm_conv_inds
+                    indice_num_per_loc.data_ptr<{self.dtype_indices}>()[filter_offset] = indice_in_num;
                 }}else{{
+                    // see calc_subm_conv_indices; the map keeps a voxel's first row
                     indices_ptr = indices.data_ptr<const {self.dtype_indices}>();
                     auto indice_num_per_loc_ptr = indice_num_per_loc.data_ptr<{self.dtype_indices}>() + filter_offset;
+                    auto indice_num_per_loc_ptr_1 = indice_num_per_loc.data_ptr<{self.dtype_indices}>() + (kv - 1 - filter_offset);
                     for (int i = 0; i < indice_in_num; ++i){{
                         tv::array<int, {self.ndim + 1}> npq_offset;
                         if (loc_iter.query_npq_no_stride(indices_ptr, npq_offset)){{
                             auto index = loc_iter.layout_npq(npq_offset);
                             auto iter = hash.find(index);
                             if (iter != hash.end()){{
-                                auto old_num = indice_num_per_loc_ptr[0]++;
-                                indice_pairs_ptr[filter_offset_mul_indices_pair_size + old_num] = i;
-                                indice_pairs_ptr[indices_pair_size_mul_RS + filter_offset_mul_indices_pair_size + old_num] = iter->second;
-                                indice_pairs_ptr[filter_offset_mul_indices_pair_size_1 + old_num] = iter->second;
-                                indice_pairs_ptr[indices_pair_size_mul_RS + filter_offset_mul_indices_pair_size_1 + old_num] = i;
+                                bool is_representative = hash.find(loc_iter.layout_npq(indices_ptr))->second == i;
+                                if (is_representative){{
+                                    auto old_num = indice_num_per_loc_ptr[0]++;
+                                    indice_pairs_ptr[filter_offset_mul_indices_pair_size + old_num] = i;
+                                    indice_pairs_ptr[indices_pair_size_mul_RS + filter_offset_mul_indices_pair_size + old_num] = iter->second;
+                                }}
+                                auto old_num_1 = indice_num_per_loc_ptr_1[0]++;
+                                indice_pairs_ptr[filter_offset_mul_indices_pair_size_1 + old_num_1] = iter->second;
+                                indice_pairs_ptr[indices_pair_size_mul_RS + filter_offset_mul_indices_pair_size_1 + old_num_1] = i;
                             }}
                         }}
                         indices_ptr += {self.ndim + 1};
@@ -1732,18 +2084,33 @@ class SparseConvIndicesCPU(pccm.ParameterizedClass):
             int indices_pair_size = indice_pairs.dim(2);
             int indices_pair_size_mul_RS = indices_pair_size * kv;
             auto indice_pairs_ptr = indice_pairs.data_ptr<{self.dtype_indices}>();
-            std::unordered_map<{self.dtype_indices}, {self.dtype_indices}> hash;
+            // output keys need 64 bits on output grids of more than 2^31 cells
+            std::unordered_map<int64_t, {self.dtype_indices}> hash;
             auto indices_ptr = indices.data_ptr<const {self.dtype_indices}>();
             auto out_inds_ptr = out_inds.data_ptr<{self.dtype_indices}>();
-            TV_ASSERT_RT_ERR(input_dims.op<tv::arrayops::prod>() < std::numeric_limits<{self.dtype_indices}>::max(), 
-                "kernel volume must smaller than max value of {self.dtype_indices}");
             int indice_in_num = indices.dim(0);
             {self.dtype_indices} hashval;
+            // only a voxel's first (smallest) row feeds the outputs, as on the GPU
+            std::vector<bool> row_is_representative(indice_in_num, true);
+            {{
+                std::unordered_map<int64_t, int> first_row;
+                for (int i = 0; i < indice_in_num; ++i){{
+                    int64_t key = indices_ptr[i * {self.ndim + 1}];
+                    for (int d = 0; d < {self.ndim}; ++d){{
+                        key = key * input_dims[d] + indices_ptr[i * {self.ndim + 1} + d + 1];
+                    }}
+                    row_is_representative[i] = first_row.insert({{key, i}}).second;
+                }}
+            }}
             for (int filter_offset = 0; filter_offset < kv; ++filter_offset){{
                 int filter_offset_mul_indices_pair_size = filter_offset * indices_pair_size;
                 indices_ptr = indices.data_ptr<const {self.dtype_indices}>();
                 auto indice_num_per_loc_ptr = indice_num_per_loc.data_ptr<{self.dtype_indices}>() + filter_offset;
                 for (int i = 0; i < indice_in_num; ++i){{
+                    if (!row_is_representative[i]){{
+                        indices_ptr += {self.ndim + 1};
+                        continue;
+                    }}
                     tv::array<int, {self.ndim + 1}> npq_offset;
                     bool valid;
                     if (transposed){{

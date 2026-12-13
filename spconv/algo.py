@@ -36,7 +36,8 @@ from cumm.tensorview.gemm import ConvParams, GemmAlgoDesp, GemmParams
 from cumm import dtypes
 
 from spconv.constants import (NDIM_DONT_CARE, SPCONV_BWD_SPLITK,
-                              SPCONV_NVRTC_MODE, SPCONV_DEBUG_NVRTC_KERNELS)
+                              SPCONV_NVRTC_MODE, SPCONV_DEBUG_NVRTC_KERNELS,
+                              SPCONV_DETERMINISTIC_TUNER)
 from spconv.core import ALL_IMPGEMM_PARAMS, AlgoHint, ConvAlgo, ALL_NATIVE_PARAMS
 from spconv.core_cc.cumm.conv.main import ConvMainUnitTest
 from spconv.core_cc.cumm.gemm.main import GemmMainUnitTest
@@ -1055,6 +1056,8 @@ GEMM_CPP = GemmTunerSimple([
 CONV_CPP = ConvTunerSimple([
             algocore.get_conv_algo_desp_from_param(p)
             for p in ALL_IMPGEMM_PARAMS])
+GEMM_CPP.set_deterministic(SPCONV_DETERMINISTIC_TUNER)
+CONV_CPP.set_deterministic(SPCONV_DETERMINISTIC_TUNER)
 
 if __name__ == "__main__":
     for desp in ALL_CONV_ALGO_DESPS:

@@ -23,9 +23,9 @@ import pccm
 from pccm.__version__ import __version__ as pccm_version
 from ccimport import compat
 from .pointops import Point2Voxel, Point2VoxelCPU
-from .indices import SparseConvIndicesKernel, CudaCommonKernel, SparseConvIndicesCPU
+from .indices import SparseConvIndicesKernel, CudaCommonKernel, SparseConvIndicesCPU, TABLE_ITEMS
 from .maxpool import IndiceMaxPool, IndiceMaxPoolCPU
-from .gather import GatherCPU
+from .gather import GatherCPU, RepeatedRowSum
 from .alloc import ExternalAllocator, ThrustAllocator
 from spconv.constants import SPCONV_DIRECT_TABLE_HASH_SIZE_SCALE, AllocKeys
 import re
@@ -117,7 +117,8 @@ class SpconvOps(pccm.Class):
                     self.generate_conv_inds_mask_stage2,
                     self.unique_hash, self.assign_output_direct_hash, 
                     self.generate_conv_inds_mask_stage1_direct_table,
-                    self.generate_conv_inds_stage2_mask_direct_table
+                    self.generate_conv_inds_stage2_mask_direct_table,
+                    self.generate_representative_rows
                 ]
                 self.add_impl_only_param_class(cuda_funcs, f"ops{ndim}d",
                                                indices,
@@ -193,6 +194,8 @@ class SpconvOps(pccm.Class):
         code.arg("transposed", f"bool", "false")
 
         code.arg("stream_int", f"std::uintptr_t", "0", pyanno="int")
+        code.arg("row_is_representative", "tv::Tensor", "tv::Tensor()",
+                 "cumm.tensorview.Tensor = Tensor()")
         if CUMM_CPU_ONLY_BUILD:
             return code.make_invalid()
         code.raw(f"""
@@ -218,12 +221,42 @@ class SpconvOps(pccm.Class):
                 return SpconvIndices{ndim}D::generate_conv_inds_stage1(indices,
                     indice_pairs, indice_pairs_uniq, indice_num_per_loc,
                     batch_size, output_dims_, input_dims_, 
-                    ksize_, stride_, padding_, dilation_, transposed, stream_int);
+                    ksize_, stride_, padding_, dilation_, transposed, stream_int,
+                    row_is_representative);
             }}
             """)
         code.raw(f"""TV_THROW_RT_ERR("unknown ndim", ndim);""")
 
         return code  # .ret("int")
+
+    @pccm.pybind.mark
+    @_STATIC_FUNCTION
+    def generate_representative_rows(self):
+        """row_is_representative[i] = 1 if row i is the smallest row of its voxel, else 0."""
+        code = pccm.FunctionCode()
+        code.arg("indices, hashdata_k, hashdata_v, row_is_representative", "tv::Tensor")
+        code.arg("batch_size", "int")
+        code.arg("input_dims", f"std::vector<int>")
+        code.arg("stream_int", f"std::uintptr_t", "0", pyanno="int")
+        if CUMM_CPU_ONLY_BUILD:
+            return code.make_invalid()
+        code.raw(f"""
+        int ndim = indices.dim(1) - 1;
+        TV_ASSERT_RT_ERR(input_dims.size() == ndim, "your params size not equal to ndim", ndim);
+        """)
+        for ndim in self.ndims:
+            code.raw(f"""
+            if (ndim == {ndim}){{
+                tv::array<int, {ndim}> input_dims_array;
+                for (int i = 0; i < {ndim}; ++i){{
+                    input_dims_array[i] = input_dims[i];
+                }}
+                return SpconvIndices{ndim}D::generate_representative_rows(indices, hashdata_k, hashdata_v,
+                    row_is_representative, batch_size, input_dims_array, stream_int);
+            }}
+            """)
+        code.raw(f"""TV_THROW_RT_ERR("unknown ndim", ndim);""")
+        return code
 
     @pccm.pybind.mark
     @_STATIC_FUNCTION
@@ -416,6 +449,13 @@ class SpconvOps(pccm.Class):
         code.arg("ksize, stride, padding, dilation", f"std::vector<int>")
 
         code.arg("stream_int", f"std::uintptr_t", "0", pyanno="int")
+        # see SparseConvIndicesKernel.assign_output_direct_hash: with the table and the
+        # number of sorted unique keys, output indices follow the keys' order
+        code.arg("hashdata_k", "tv::Tensor", "tv::Tensor()",
+                 "cumm.tensorview.Tensor = Tensor()")
+        code.arg("hashdata_v", "tv::Tensor", "tv::Tensor()",
+                 "cumm.tensorview.Tensor = Tensor()")
+        code.arg("num_unique", "int", "-1")
         code.raw(f"""
         int ndim = out_indices.dim(1) - 1;
         TV_ASSERT_RT_ERR(output_dims.size() == ndim && input_dims.size() == ndim &&
@@ -439,7 +479,8 @@ class SpconvOps(pccm.Class):
                 }}
                 return SpconvIndices{ndim}D::assign_output_direct_hash(
                     out_indices_offset, out_indices, batch_size, output_dims_, input_dims_, 
-                    ksize_, stride_, padding_, dilation_, stream_int);
+                    ksize_, stride_, padding_, dilation_, stream_int, hashdata_k, hashdata_v,
+                    num_unique);
             }}
             """)
         code.raw(f"""TV_THROW_RT_ERR("unknown ndim", ndim);""")
@@ -462,6 +503,8 @@ class SpconvOps(pccm.Class):
         code.arg("ksize, stride, padding, dilation", f"std::vector<int>")
         code.arg("transposed", f"bool", "false")
         code.arg("stream_int", f"std::uintptr_t", "0", pyanno="int")
+        # see SparseConvIndicesKernel.generate_conv_inds_stage2_mask_template
+        code.arg("repeated", "tv::Tensor", "tv::Tensor()", "cumm.tensorview.Tensor = Tensor()")
         code.raw(f"""
         int ndim = indices.dim(1) - 1;
         TV_ASSERT_RT_ERR(output_dims.size() == ndim && input_dims.size() == ndim &&
@@ -488,7 +531,8 @@ class SpconvOps(pccm.Class):
                     indice_pairs_uniq, indice_pairs_uniq_before_sort,
                     out_inds, mask_fwd, mask_bwd,
                     num_out_act, batch_size, output_dims_, input_dims_, 
-                    ksize_, stride_, padding_, dilation_, transposed, stream_int);
+                    ksize_, stride_, padding_, dilation_, transposed, stream_int,
+                    repeated);
             }}
             """)
         code.raw(f"""TV_THROW_RT_ERR("unknown ndim", ndim);""")
@@ -512,6 +556,8 @@ class SpconvOps(pccm.Class):
         code.arg("ksize, stride, padding, dilation", f"std::vector<int>")
         code.arg("transposed", f"bool", "false")
         code.arg("stream_int", f"std::uintptr_t", "0", pyanno="int")
+        # see SparseConvIndicesKernel.generate_conv_inds_stage2_mask_template
+        code.arg("repeated", "tv::Tensor", "tv::Tensor()", "cumm.tensorview.Tensor = Tensor()")
         code.raw(f"""
         int ndim = indices.dim(1) - 1;
         TV_ASSERT_RT_ERR(output_dims.size() == ndim && input_dims.size() == ndim &&
@@ -538,7 +584,8 @@ class SpconvOps(pccm.Class):
                     indice_pairs_uniq, indice_pairs_uniq_before_sort,
                     out_inds, mask_fwd, mask_bwd,
                     num_out_act, batch_size, output_dims_, input_dims_, 
-                    ksize_, stride_, padding_, dilation_, transposed, stream_int);
+                    ksize_, stride_, padding_, dilation_, transposed, stream_int,
+                    repeated);
             }}
             """)
         code.raw(f"""TV_THROW_RT_ERR("unknown ndim", ndim);""")
@@ -695,6 +742,25 @@ class SpconvOps(pccm.Class):
         """)
         return code
 
+
+    @pccm.pybind.mark
+    @_STATIC_FUNCTION
+    def repeated_rows_rest_sum(self):
+        """out[rep] = sum of values over the other rows of rep's voxel, for the voxels in
+        (rows, offsets); see RepeatedRowSum. out must be zero-initialised."""
+        code = pccm.FunctionCode()
+        if CUMM_CPU_ONLY_BUILD:
+            return code.make_invalid()
+        code.arg("out", "tv::Tensor")
+        code.arg("values", "tv::Tensor")
+        code.arg("rows", "tv::Tensor")
+        code.arg("offsets", "tv::Tensor")
+        code.arg("stream", "std::uintptr_t", "0", pyanno="int")
+        code.add_dependency(RepeatedRowSum)
+        code.raw(f"""
+        return RepeatedRowSum::rest_sum(out, values, rows, offsets, stream);
+        """)
+        return code
 
     @pccm.pybind.mark
     @_STATIC_FUNCTION
@@ -1554,6 +1620,108 @@ class SpconvOps(pccm.Class):
         """)
         return code.ret("int")
 
+    @pccm.pybind.mark
+    @_STATIC_FUNCTION
+    def sort_keys_radix(self):
+        """Sorts the keys data[0:count], all in [0, key_bound), ascending: into out[0:count]
+        when out is given, else in place. The radix sort reads only the bits below key_bound.
+        One temporary allocation from alloc_func; no host synchronization."""
+        code = pccm.code()
+        code.arg("data, out", "tv::Tensor")
+        code.arg("count", "int")
+        code.arg("key_bound", "int64_t")
+        code.arg("alloc_func", "std::function<std::uintptr_t(std::size_t)>")
+        code.arg("stream_int", f"std::uintptr_t", "0", pyanno="int")
+        if CUMM_CPU_ONLY_BUILD:
+            return code.make_invalid()
+        # cub ships with thrust
+        code.add_dependency(CustomThrustLib)
+        code.raw(f"""
+        TV_ASSERT_RT_ERR(count >= 0 && count <= data.dim(0), "error");
+        TV_ASSERT_RT_ERR(out.empty() || (count <= out.dim(0) && out.dtype() == data.dtype()), "error");
+        if (count == 0){{
+            return;
+        }}
+        auto stream = reinterpret_cast<cudaStream_t>(stream_int);
+        tv::dispatch<int32_t, int64_t>(data.dtype(), [&](auto I){{
+            using T = TV_DECLTYPE(I);
+            // nonnegative keys order alike as unsigned, which the radix sort takes as they are
+            using U = std::make_unsigned_t<T>;
+            int end_bit = 1;
+            while (end_bit < int(sizeof(T) * 8) && (uint64_t(1) << end_bit) < uint64_t(key_bound)){{
+                ++end_bit;
+            }}
+            auto keys = reinterpret_cast<U*>(data.data_ptr<T>());
+            size_t temp_bytes = 0;
+            auto status = cub::DeviceRadixSort::SortKeys(nullptr, temp_bytes, keys, keys, count, 0, end_bit, stream);
+            TV_ASSERT_RT_ERR(status == cudaSuccess, "radix sort failed", cudaGetErrorString(status));
+            // in place: sort into the front of the allocation, then copy back
+            size_t sorted_bytes = out.empty() ? tv::align_up(size_t(count) * sizeof(U), size_t(256)) : 0;
+            auto memory = reinterpret_cast<char*>(alloc_func(sorted_bytes + temp_bytes));
+            auto sorted = out.empty() ? reinterpret_cast<U*>(memory) : reinterpret_cast<U*>(out.data_ptr<T>());
+            status = cub::DeviceRadixSort::SortKeys(memory + sorted_bytes, temp_bytes, keys, sorted, count, 0, end_bit, stream);
+            TV_ASSERT_RT_ERR(status == cudaSuccess, "radix sort failed", cudaGetErrorString(status));
+            if (out.empty()){{
+                status = cudaMemcpyAsync(keys, sorted, size_t(count) * sizeof(U), cudaMemcpyDeviceToDevice, stream);
+                TV_ASSERT_RT_ERR(status == cudaSuccess, "copy failed", cudaGetErrorString(status));
+            }}
+        }});
+        """)
+        return code
+
+    @pccm.pybind.mark
+    @_STATIC_FUNCTION
+    def sort_pairs_by_output(self):
+        """Orders every Native pair list by output row, in place. The generators append pairs
+        with atomic counters, so the order of a list, and with it the order in which the weight
+        gradient sums the list, changed from call to call; the forward does not depend on it."""
+        code = pccm.code()
+        code.arg("pair", "tv::Tensor")  # [2, kv, pair_size]
+        code.arg("indice_num_per_loc", "tv::Tensor")  # [kv]
+        code.arg("num_act_out", "int")
+        code.arg("allocator", "ExternalAllocator&")
+        code.arg("stream_int", f"std::uintptr_t", "0", pyanno="int")
+        if CUMM_CPU_ONLY_BUILD:
+            return code.make_invalid()
+        code.add_dependency(TensorViewKernel)
+        code.add_param_class("cudakers", self.cuda_common_kernel)
+        code.raw(f"""
+        // a list names an output at most once: scatter the lists into a dense table, then read
+        // every row back in output order
+        auto custream = reinterpret_cast<cudaStream_t>(stream_int);
+        auto tvctx = tv::Context();
+        tvctx.set_cuda_stream(custream);
+        TV_ASSERT_RT_ERR(pair.dtype() == tv::int32 && indice_num_per_loc.dtype() == tv::int32, "int32 pairs expected");
+        int kv = pair.dim(1);
+        int pair_size = pair.dim(2);
+        if (num_act_out == 0){{
+            return;
+        }}
+        constexpr int kThreads = 256;
+        int num_blocks = tv::div_up(num_act_out, {TABLE_ITEMS} * kThreads);
+        auto table_guard = allocator.full_int_guard({{int64_t(kv), int64_t(num_act_out)}}, -1, tv::int32, 0,
+            "", stream_int);
+        auto offsets_guard = allocator.empty_guard({{int64_t(kv), int64_t(num_blocks)}}, tv::int32, 0);
+        auto invalid_guard = allocator.zeros_guard({{1}}, tv::int32, 0, "", stream_int);
+        auto table = table_guard->tensor.data_ptr<int>();
+        auto offsets = offsets_guard->tensor.data_ptr<int>();
+        tv::cuda::Launch launcher_scatter(pair_size, custream);
+        launcher_scatter.blocks.y = kv;
+        launcher_scatter(cudakers::pairs_to_table_kernel<int>, table, pair.data_ptr<const int>(),
+            indice_num_per_loc.data_ptr<const int>(), pair_size, num_act_out, kv);
+        tv::cuda::Launch launcher_rows(dim3(num_blocks, kv), dim3(kThreads), custream);
+        launcher_rows(cudakers::count_table_rows_kernel<int>, offsets, table, num_act_out, num_blocks);
+        tv::cuda::Launch launcher_scan(dim3(kv), dim3(1024), custream);
+        launcher_scan(cudakers::scan_table_rows_kernel<int>, offsets, invalid_guard->tensor.data_ptr<int>(),
+            indice_num_per_loc.data_ptr<const int>(), pair_size, num_blocks);
+        launcher_rows(cudakers::table_to_pairs_kernel<int>, pair.data_ptr<int>(), table, offsets,
+            pair_size, num_act_out, num_blocks, kv);
+        TV_CHECK_CUDA_ERR_V2("sort_pairs_by_output failed");
+        TV_ASSERT_RT_ERR(invalid_guard->tensor.cpu(tvctx).data_ptr<int>()[0] == 0,
+            "a pair list names an output twice or an invalid one");
+        """)
+        return code
+
     @pccm.pybind.mark 
     @pccm.static_function
     def get_handcrafted_max_act_out(self):
@@ -1723,6 +1891,7 @@ class SpconvOps(pccm.Class):
         tv::Tensor pair;
         if (subm){{
             if (preallocated.find({pccm.literal(AllocKeys.PairFwd)}) != preallocated.end()){{
+                // must hold -1: the pair kernels write found pairs only, keeping the smallest row per slot
                 pair = preallocated.at({pccm.literal(AllocKeys.PairFwd)});
             }}
             else{{
@@ -1832,6 +2001,8 @@ class SpconvOps(pccm.Class):
             ExternalAllocator::guard_t indice_pairs_uniq_guard, indice_pairs_uniq_bkp_guard;
             tv::Tensor hash_k, hash_v, indice_pairs_uniq;
             int max_num_act = get_handcrafted_max_act_out(num_act_in, ksize, stride, padding, dilation);
+            // direct table: number of unique output keys (may exceed a bounded output count)
+            int num_unique_direct = -1;
             if (transposed){{
                 max_num_act = pair_size;
             }}
@@ -1885,6 +2056,25 @@ class SpconvOps(pccm.Class):
                         {pccm.literal(AllocKeys.TightUniqueCount)}, stream_int);
                     num_act_out = unique_hash(hash_k, hash_v, uniqcnt->tensor, 
                         indice_pairs_uniq, num_out_act_bound, stream_int);
+                    // the table hands out output indices in thread order; sort the unique keys
+                    // so that assign_output_direct_hash numbers the outputs in key order (without
+                    // an output bound unique_hash returns their number)
+                    num_unique_direct = num_out_act_bound > 0 ? uniqcnt->tensor.cpu(tvctx).data_ptr<int>()[0] : num_act_out;
+                    int64_t num_cells = batch_size;
+                    for (int i = 0; i < out_shape.size(); ++i){{
+                        num_cells *= out_shape[i];
+                    }}
+                    char* sort_memory = nullptr;
+                    std::size_t sort_bytes = 0;
+                    sort_keys_radix(indice_pairs_uniq, tv::Tensor(), num_unique_direct, num_cells,
+                        [&](std::size_t num_bytes){{
+                            sort_bytes = num_bytes;
+                            sort_memory = thrustalloc.allocate(num_bytes);
+                            return reinterpret_cast<std::uintptr_t>(sort_memory);
+                        }}, stream_int);
+                    if (sort_memory != nullptr){{
+                        thrustalloc.deallocate(sort_memory, sort_bytes);
+                    }}
                 }}else{{
                     num_act_out = apply_thrust_unique_to_indice_pairs_uniq(indice_pairs_uniq, thrustalloc, stream_int);
                 }}
@@ -1955,9 +2145,11 @@ Your Conv Params: )" << "\\n";
                 tv::CUDAKernelTimerGuard timer_guard(std::string("gen_conv_inds_stage2_") + std::to_string(num_act_out), 
                     timer, reinterpret_cast<cudaStream_t>(stream_int));
                 if (direct_table){{
-                    assign_output_direct_hash(indice_pairs_uniq, out_inds, 
+                    // all num_unique_direct keys: those past a bounded output count leave the table
+                    assign_output_direct_hash(indice_pairs_uniq_guard->tensor, out_inds,
                         batch_size, out_shape, 
-                        input_dims, ksize, stride, padding, dilation, stream_int);
+                        input_dims, ksize, stride, padding, dilation, stream_int,
+                        hash_k, hash_v, num_unique_direct);
                     generate_conv_inds_stage2_mask_direct_table(indices, hash_k, hash_v, pair_fwd, pair_bwd,
                         indice_pairs_uniq, indice_pairs_uniq_bkp, 
                         out_inds, pair_mask_fwd, pair_mask_bwd, num_act_out,
@@ -2029,6 +2221,9 @@ Your Conv Params: )" << "\\n";
         code.arg("stream_int", f"std::uintptr_t", "0")
         code.arg("num_out_act_bound", f"int", "-1")
         code.arg("num_input_act_bound", f"int", "-1")
+        # order every pair list by output row (sort_pairs_by_output); only the weight gradient
+        # depends on the order
+        code.arg("order_pairs", "bool", "true")
 
         
         code.raw(f"""
@@ -2106,6 +2301,9 @@ Your Conv Params: )" << "\\n";
                     }}
                     generate_subm_conv_inds(indices, hash_k, hash_v, pair, out_inds, indice_num_per_loc,
                         batch_size, input_dims, ksize, dilation, tv::Tensor(), false, stream_int);
+                    if (order_pairs){{
+                        sort_pairs_by_output(pair, indice_num_per_loc, num_act_out, allocator, stream_int);
+                    }}
                 }}
                 """)
             else:
@@ -2141,9 +2339,24 @@ Your Conv Params: )" << "\\n";
                         {{int64_t(pair.numel() / 2 + 1)}}, indice_uniq_dtype, 0,
                         {pccm.literal(AllocKeys.IndicePairsUniqBackup)});
 
+                    // only a voxel's representative (smallest row) feeds the outputs: the rows of
+                    // a voxel would target one output in one list, whose scatter is not atomic
+                    auto row_is_representative_guard = allocator.empty_guard({{indices.dim(0)}}, tv::int32, 0);
+                    {{
+                        std::vector<int64_t> input_dims_i64(input_dims.begin(), input_dims.end());
+                        int64_t in_spatial_volume = std::accumulate(input_dims_i64.begin(),
+                            input_dims_i64.end(), int64_t(1), std::multiplies<int64_t>()) * batch_size;
+                        bool use_int64_rows_hash_k = in_spatial_volume >= int64_t(std::numeric_limits<int>::max());
+                        auto rows_hash_k_guard = allocator.empty_guard({{indices.dim(0) * 2}},
+                            use_int64_rows_hash_k ? tv::int64 : tv::int32, 0);
+                        auto rows_hash_v_guard = allocator.empty_guard({{indices.dim(0) * 2}}, tv::int32, 0);
+                        generate_representative_rows(indices, rows_hash_k_guard->tensor, rows_hash_v_guard->tensor,
+                            row_is_representative_guard->tensor, batch_size, input_dims, stream_int);
+                    }}
                     generate_conv_inds_stage1(indices, pair, indice_pairs_uniq,
                         indice_num_per_loc, batch_size, out_shape, input_dims, ksize,
-                        stride, padding, dilation, transposed, stream_int);
+                        stride, padding, dilation, transposed, stream_int,
+                        row_is_representative_guard->tensor);
                     indice_pairs_uniq_bkp_guard->tensor.copy_(indice_pairs_uniq, tvctx);
 
                     // TODO pytorch unique may be faster?
@@ -2204,6 +2417,9 @@ Your Conv Params: )" << "\\n";
                         out_inds, indice_num_per_loc, num_act_out,
                         batch_size, out_shape, input_dims, ksize, stride, padding, dilation,
                         transposed, stream_int, use_bound_algo);
+                    if (order_pairs){{
+                        sort_pairs_by_output(pair, indice_num_per_loc, num_act_out, allocator, stream_int);
+                    }}
                 }}
                 """)
             else:

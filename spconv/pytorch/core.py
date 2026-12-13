@@ -57,11 +57,18 @@ class ThrustSortAllocator:
         return ten.data_ptr()
 
 
+def unique_row_segments(device: torch.device):
+    """ops.repeated_row_segments of rows that all have voxels of their own."""
+    return (torch.zeros(0, dtype=torch.int32, device=device),
+            torch.zeros(1, dtype=torch.int32, device=device))
+
+
 class IndiceData(object):
     def __init__(self, out_indices, indices, indice_pairs, indice_pair_num,
                  spatial_shape, out_spatial_shape, is_subm: bool, algo: ConvAlgo,
                  ksize: List[int], stride: List[int], dilation: List[int], padding: List[int],
-                 voxel_num: Optional[Any] = None):
+                 voxel_num: Optional[Any] = None,
+                 pairs_ordered: bool = True):
         self.out_indices = out_indices
         self.indices = indices
         self.indice_pairs = indice_pairs
@@ -76,6 +83,13 @@ class IndiceData(object):
         self.padding = padding
         # voxel_num is only used in tensorrt conversion.
         self.voxel_num = voxel_num
+        # ops.repeated_row_segments of `indices`, computed on first use (None before): for
+        # the backward of submanifold layers and the output of an inverse convolution
+        self.repeated_rows = None
+        self.repeated_offsets = None
+        # whether every pair list is ordered by output row (ops.order_native_pairs), which the
+        # weight gradient needs to sum in a fixed order; lists built without gradients are not
+        self.pairs_ordered = pairs_ordered
 
 
 class ImplicitGemmIndiceData(object):
@@ -89,7 +103,8 @@ class ImplicitGemmIndiceData(object):
                  out_spatial_shape, is_subm: bool, algo: ConvAlgo,
                  ksize: List[int], stride: List[int], dilation: List[int], padding: List[int],
                  in_voxel_num: Optional[Any] = None,
-                 out_voxel_num: Optional[Any] = None):
+                 out_voxel_num: Optional[Any] = None,
+                 rows_repeat: Optional[bool] = None):
         self.out_indices = out_indices
         self.indices = indices
         self.pair_fwd = pair_fwd
@@ -110,6 +125,12 @@ class ImplicitGemmIndiceData(object):
         # in/out voxel_num is only used in tensorrt conversion.
         self.in_voxel_num = in_voxel_num
         self.out_voxel_num = out_voxel_num
+        # see IndiceData; known at once when the pair generator reports that no two input
+        # rows met in a pair slot (rows_repeat of ops.get_indice_pairs_implicit_gemm)
+        self.repeated_rows = None
+        self.repeated_offsets = None
+        if rows_repeat is False:
+            self.repeated_rows, self.repeated_offsets = unique_row_segments(indices.device)
 
 
 def scatter_nd(indices, updates, shape):
@@ -124,7 +145,7 @@ def scatter_nd(indices, updates, shape):
     flatted_indices = indices.view(-1, ndim)
     slices = [flatted_indices[:, i] for i in range(ndim)]
     slices += [Ellipsis]
-    ret[slices] = updates.view(*output_shape)
+    ret[tuple(slices)] = updates.view(*output_shape)
     return ret
 
 
@@ -264,9 +285,20 @@ class SparseConvTensor(metaclass=SpConvTensorMeta):
     def dense(self, channels_first: bool = True):
         output_shape = [self.batch_size] + list(
             self.spatial_shape) + [self.features.shape[1]]
-        res = scatter_nd(
-            self.indices.to(self.features.device).long(), self.features,
-            output_shape)
+        indices = self.indices.to(self.features.device).long()
+        # every row of a voxel writes the features of the voxel's representative (its smallest
+        # row, the one the convolutions read), so rows that repeat a voxel do not race; only
+        # the representative's own write carries the gradient
+        voxel = indices[:, 0]
+        for dim, size in enumerate(self.spatial_shape):
+            voxel = voxel * size + indices[:, dim + 1]
+        rows = torch.arange(indices.shape[0], device=indices.device)
+        smallest = torch.full((int(np.prod(output_shape[:-1])), ), indices.shape[0],
+                              dtype=torch.int64, device=indices.device)
+        representative = smallest.scatter_reduce(0, voxel, rows, reduce="amin")[voxel]
+        updates = torch.where((representative == rows)[:, None], self.features,
+                              self.features.detach()[representative])
+        res = scatter_nd(indices, updates, output_shape)
         if not channels_first:
             return res
         ndim = len(self.spatial_shape)

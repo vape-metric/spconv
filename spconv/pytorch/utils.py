@@ -121,6 +121,7 @@ class PointToVoxel(object):
                                             dtype=torch.int64,
                                             device=pc.device)
 
+                pc = pc.contiguous()  # the CUDA kernels read rows of pc.shape[1] values
                 pc_tv = torch_tensor_to_tv(pc)
                 stream = get_current_stream()
                 voxels_tv = torch_tensor_to_tv(self.voxels)

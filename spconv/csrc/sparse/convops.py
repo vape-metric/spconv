@@ -14,6 +14,78 @@ from .alloc import ExternalAllocator
 from cumm.common import CompileInfo
 from .inference import InferenceOps
 
+
+def deterministic_candidates(desp_type: str, is_wgrad: str, wgrad_tiles: str,
+                             reduce_k: str, same_order: str = "true") -> str:
+    """C++ for tune_and_cache: with deterministic_ set, keep in `avail` only the kernels
+    that sum in the canonical kernel's order, and set `fixed_splitk` (0 otherwise).
+
+    Timing picks different kernels in different processes, and kernels that reduce in a
+    different order give different bits. Kernels with the same MMA instruction, accumulator
+    and compute types, K split inside the CTA (and warp K step when it splits) and split-K
+    mode give the same bits; tile M/N, the CTA's K extent without a split, stages and
+    architecture only lay the work out differently. The canonical kernel (prebuilt, newest
+    architecture, smallest tile area, name) fixes that structure and the timing picks among
+    the kernels that share it. The weight gradient takes its split-K count from the problem
+    shape, and with split-K the CTA's K extent sets the slice boundaries, so it is fixed too.
+    """
+    return f"""
+        // 0: time the default split-K counts, otherwise this count only
+        int fixed_splitk = 0;
+        if (deterministic_){{
+            TV_ASSERT_RT_ERR(!avail.empty(), "can't find suitable algorithm");
+            auto needs_nvrtc = [this]({desp_type}& d){{
+                return d.is_nvrtc || prebuilt_names_.find(d.__repr__()) == prebuilt_names_.end();
+            }};
+            auto canonical = *std::min_element(avail.begin(), avail.end(),
+                [&]({desp_type}& x, {desp_type}& y){{
+                    bool x_nvrtc = needs_nvrtc(x);
+                    bool y_nvrtc = needs_nvrtc(y);
+                    if (x_nvrtc != y_nvrtc){{
+                        return !x_nvrtc;
+                    }}
+                    if (x.min_arch != y.min_arch){{
+                        return x.min_arch > y.min_arch;
+                    }}
+                    int x_area = x.tile_shape[0] * x.tile_shape[1];
+                    int y_area = y.tile_shape[0] * y.tile_shape[1];
+                    if (x_area != y_area){{
+                        return x_area < y_area;
+                    }}
+                    return x.__repr__() < y.__repr__();
+                }});
+            fixed_splitk = 1;
+            if (canonical.split_k_serial() && {is_wgrad}){{
+                // the weight gradient sums every row into a small output: split until the
+                // slices give enough CTAs to fill the GPU
+                int tiles = {wgrad_tiles};
+                while (fixed_splitk < 32 && fixed_splitk * tiles < 4096){{
+                    fixed_splitk *= 2;
+                }}
+            }}
+            int canonical_k_split = canonical.tile_shape[2] / canonical.warp_tile_shape[2];
+            int reduce_k = {reduce_k};
+            std::vector<{desp_type}> same_reduction;
+            for (auto& d : avail){{
+                // a warp K step that covers the whole reduction leaves nothing to split
+                bool whole_k = reduce_k <= d.warp_tile_shape[2] && reduce_k <= canonical.warp_tile_shape[2];
+                bool same = d.tensorop == canonical.tensorop && d.dacc == canonical.dacc &&
+                    d.dcomp == canonical.dcomp && {same_order} &&
+                    (whole_k || (d.tile_shape[2] / d.warp_tile_shape[2] == canonical_k_split &&
+                        (canonical_k_split == 1 || d.warp_tile_shape[2] == canonical.warp_tile_shape[2]))) &&
+                    (fixed_splitk == 1 || d.tile_shape[2] == canonical.tile_shape[2]) &&
+                    d.split_k_serial() == canonical.split_k_serial() &&
+                    d.split_k_parallel() == canonical.split_k_parallel() &&
+                    needs_nvrtc(d) == needs_nvrtc(canonical);
+                if (same){{
+                    same_reduction.push_back(d);
+                }}
+            }}
+            avail = same_reduction;
+        }}
+"""
+
+
 class ExternalSpconvMatmul(pccm.Class):
     """a helper class to warp matmul operations
     because we don't want to implement matmul
@@ -485,6 +557,8 @@ class GemmTunerSimple(pccm.ParameterizedClass):
         self.add_member(
             "nk_forward_cache_, nk_dgrad_cache_, mn_cache_",
             "std::unordered_map<algo_cache_key_t, GemmTuneResult>")
+        # True: time only the kernels that sum like a canonical one (deterministic_candidates)
+        self.add_member("deterministic_", "bool")
 
     @pccm.pybind.mark
     @pccm.constructor
@@ -492,6 +566,7 @@ class GemmTunerSimple(pccm.ParameterizedClass):
         code = pccm.code()
         code.arg("desps", "std::vector<tv::gemm::GemmAlgoDesp>")
         code.ctor_init("desps_", "desps")
+        code.ctor_init("deterministic_", "false")
         if CUMM_CPU_ONLY_BUILD:
             code.raw(f"TV_THROW_RT_ERR(\"not implemented for cpu!!!\")")
             return code
@@ -507,6 +582,14 @@ class GemmTunerSimple(pccm.ParameterizedClass):
             prebuilt_names_.insert(desp.__repr__());
         }}
         """)
+        return code
+
+    @pccm.pybind.mark
+    @pccm.member_function
+    def set_deterministic(self):
+        code = pccm.code()
+        code.arg("enable", "bool")
+        code.raw("deterministic_ = enable;")
         return code
 
     @pccm.pybind.mark
@@ -687,6 +770,10 @@ class GemmTunerSimple(pccm.ParameterizedClass):
                 "Tuple[spconv.core_cc.csrc.sparse.convops.GemmTuneResult, float]"
             )
 
+        deterministic = deterministic_candidates(
+            "tv::gemm::GemmAlgoDesp", f"(hint & {AlgoHint.BackwardWeight.value})",
+            "tv::div_up(int(m), canonical.tile_shape[0]) * tv::div_up(int(n), canonical.tile_shape[1])",
+            "k")
         code.raw(f"""
         TV_ASSERT_RT_ERR(num_run > 1, "error");
         auto mnk = extract_mnk(a.shape(), b.shape(), trans_a,
@@ -701,7 +788,7 @@ class GemmTunerSimple(pccm.ParameterizedClass):
 
         auto avail = get_all_available(a, b, c, trans_a, trans_b, 
             trans_c, arch, shuffle_type, use_tf32);
-        auto c_ = c.clone_whole_storage();
+{deterministic}        auto c_ = c.clone_whole_storage();
         std::vector<GemmTuneResult> all_profile_res;
         std::unordered_set<int> splitk_tests;
         std::vector<float> times;
@@ -721,7 +808,9 @@ class GemmTunerSimple(pccm.ParameterizedClass):
             params.alpha = alpha;
             params.beta = beta;
             params.stream = stream_int;
-            if (desp.split_k_serial() && (hint & {AlgoHint.BackwardWeight.value})){{
+            if (fixed_splitk > 0){{
+                splitk_tests = {{fixed_splitk}};
+            }} else if (desp.split_k_serial() && (hint & {AlgoHint.BackwardWeight.value})){{
                 splitk_tests = {{{', '.join(map(str, SPCONV_BWD_SPLITK))}}};
                 splitk_tests.insert(int(a.dim(0)) / std::min(1 << 10, int(a.dim(0))));
                 splitk_tests.insert(int(a.dim(0)) / std::min(1 << 11, int(a.dim(0))));
@@ -949,6 +1038,8 @@ class ConvTunerSimple(pccm.ParameterizedClass):
         self.add_member(
             "kc_forward_cache_, kc_dgrad_cache_, kc_wgrad_cache_",
             "std::unordered_map<algo_cache_key_t, ConvTuneResult>")
+        # True: time only the kernels that sum like a canonical one (deterministic_candidates)
+        self.add_member("deterministic_", "bool")
 
     @pccm.pybind.mark
     @pccm.constructor
@@ -956,6 +1047,7 @@ class ConvTunerSimple(pccm.ParameterizedClass):
         code = pccm.code()
         code.arg("desps", "std::vector<tv::gemm::ConvAlgoDesp>")
         code.ctor_init("desps_", "desps")
+        code.ctor_init("deterministic_", "false")
         if CUMM_CPU_ONLY_BUILD:
             code.raw(f"TV_THROW_RT_ERR(\"not implemented for cpu!!!\")")
             return code
@@ -973,6 +1065,14 @@ class ConvTunerSimple(pccm.ParameterizedClass):
             prebuilt_names_.insert(desp.__repr__());
         }}
         """)
+        return code
+
+    @pccm.pybind.mark
+    @pccm.member_function
+    def set_deterministic(self):
+        code = pccm.code()
+        code.arg("enable", "bool")
+        code.raw("deterministic_ = enable;")
         return code
 
     @pccm.pybind.mark
@@ -1034,7 +1134,6 @@ class ConvTunerSimple(pccm.ParameterizedClass):
                 use_f32_as_accum = fp32_accum;
             }}
         }}
-        use_f32_as_accum = false;
 
         std::vector<tv::gemm::ConvAlgoDesp> finally_algos;
         static_key_t static_key = std::make_tuple(
@@ -1182,6 +1281,17 @@ class ConvTunerSimple(pccm.ParameterizedClass):
                 "Tuple[spconv.core_cc.csrc.sparse.convops.ConvTuneResult, float]"
             )
 
+        # The forward tile M (32 or more) the timing picks sets the weight gradient's mask
+        # width; it is a multiple of every weight-gradient tile K (32 or less), so it leaves
+        # the weight-gradient candidates unchanged. The weight is [K, kv, C]; the reduction
+        # runs over input channels, output channels and output rows.
+        deterministic = deterministic_candidates(
+            "tv::gemm::ConvAlgoDesp", "op_type_cpp == tv::gemm::ConvOpType::kBackwardWeight",
+            "tv::div_up(channel_k, canonical.tile_shape[0]) * "
+            "tv::div_up(int(weight.dim(1)) * channel_c, canonical.tile_shape[1])",
+            "op_type_cpp == tv::gemm::ConvOpType::kForward ? channel_c : "
+            "(op_type_cpp == tv::gemm::ConvOpType::kBackwardInput ? channel_k : int(output.dim(0)))",
+            "d.increment_k_first == canonical.increment_k_first")
         code.raw(f"""
         TV_ASSERT_RT_ERR(num_run > 1, "error");
         auto avail = get_all_available(inp, weight, output, layout_i, layout_w,
@@ -1195,12 +1305,12 @@ class ConvTunerSimple(pccm.ParameterizedClass):
         output = output.clone();
         int channel_k = output.dim(1);
         int channel_c = inp.dim(1);
-        weight = weight.view(channel_k, -1, channel_c);
+        tv::gemm::ConvOpType op_type_cpp = static_cast<tv::gemm::ConvOpType>(op_type);
+{deterministic}        weight = weight.view(channel_k, -1, channel_c);
 
         std::vector<ConvTuneResult> all_profile_res;
         std::unordered_set<int> splitk_tests;
         std::vector<float> times;
-        tv::gemm::ConvOpType op_type_cpp = static_cast<tv::gemm::ConvOpType>(op_type);
         float min_time = -1;
         for (auto& desp : avail){{
             tv::gemm::ConvParams params({NDIM_DONT_CARE}, op_type_cpp, tv::CUDAKernelTimer(false));
@@ -1233,7 +1343,9 @@ class ConvTunerSimple(pccm.ParameterizedClass):
             }}
             params.mask_filter = mask_filter;
 
-            if (desp.split_k_serial() && (op_type_cpp == tv::gemm::ConvOpType::kBackwardWeight)){{
+            if (fixed_splitk > 0){{
+                splitk_tests = {{fixed_splitk}};
+            }} else if (desp.split_k_serial() && (op_type_cpp == tv::gemm::ConvOpType::kBackwardWeight)){{
                 splitk_tests = {{{', '.join(map(str, SPCONV_BWD_SPLITK))}}};
                 splitk_tests.insert(int(inp.dim(0)) / std::min(1 << 10, int(inp.dim(0))));
                 splitk_tests.insert(int(inp.dim(0)) / std::min(1 << 11, int(inp.dim(0))));
@@ -1614,9 +1726,6 @@ class ConvGemmOps(pccm.ParameterizedClass):
                 if (subm && i == kv_center){{
                     continue;
                 }}
-                if (subm && i > kv_center){{
-                    nhot = indice_pair_num_cpu_ptr[kv - i - 1];
-                }}
                 if (nhot <= 0){{
                     continue;
                 }}
@@ -1704,9 +1813,6 @@ class ConvGemmOps(pccm.ParameterizedClass):
             if (subm && i == kv_center){{
                 continue;
             }}
-            if (subm && i > kv_center){{
-                nhot = indice_pair_num_cpu_ptr[kv - i - 1];
-            }}
             if (nhot <= 0){{
                 continue;
             }}
@@ -1765,6 +1871,10 @@ class ConvGemmOps(pccm.ParameterizedClass):
         code.arg("algo", "int", f"{ConvAlgo.Native.value}")
         code.arg("stream_int", f"std::uintptr_t", "0", pyanno="int")
         code.arg("use_tf32", "bool", "true")
+        # submanifold convolution with rows that repeat a voxel: out_bp plus, at every
+        # representative, the sum of out_bp over the other rows of its voxel (empty otherwise)
+        code.arg("dout_agg", "tv::Tensor", "tv::Tensor()",
+                 "cumm.tensorview.Tensor = Tensor()")
 
         code.raw(f"""
         int kv_dim, out_channel, kv;
@@ -1793,6 +1903,8 @@ class ConvGemmOps(pccm.ParameterizedClass):
             filter_shape_per_kv = {{out_channel, filters.dim(-1)}};
         }}
         int kv_center = kv / 2;
+        bool rows_repeat = !dout_agg.empty();
+        TV_ASSERT_RT_ERR(!rows_repeat || subm, "dout_agg is defined for submanifold convolution only");
         tv::Tensor din;
         auto dfilters = allocator.zeros({pccm.literal(AllocKeys.DFilters)}, 
                 prev_filter_shape_vec, features.dtype(), features.device(), stream_int);
@@ -1838,9 +1950,6 @@ class ConvGemmOps(pccm.ParameterizedClass):
                 int nhot = indice_pair_num_cpu_ptr[i];
                 if (subm && i == kv_center){{
                     continue;
-                }}
-                if (subm && i > kv_center){{
-                    nhot = indice_pair_num_cpu_ptr[kv - i - 1];
                 }}
                 if (nhot <= 0){{
                     continue;
@@ -2012,9 +2121,6 @@ class ConvGemmOps(pccm.ParameterizedClass):
             if (subm && i == kv_center){{
                 continue;
             }}
-            if (subm && i > kv_center){{
-                nhot = indice_pair_num_cpu_ptr[kv - i - 1];
-            }}
             if (nhot <= 0){{
                 continue;
             }}
@@ -2022,24 +2128,49 @@ class ConvGemmOps(pccm.ParameterizedClass):
             auto out_indices = pair_out[i].slice_first_axis(0, nhot);
             auto filter_i = filters.select(kv_dim, i);
             float beta = inited ? 1.0 : 0.0;
-
-            gemm_tuner.run_with_tuned_result(
-                tuned_res_dgrad,
-                out_bp,
-                filter_i,
-                din,
-                false,
-                !is_KC_not_CK,
-                false,
-                arch,
-                stream_int,
-                sac_shuffle_type,
-                out_indices,
-                tv::Tensor(),
-                inp_indices,
-                {AlgoHint.BackwardInput.value},
-                1.0,
-                beta);
+            // With repeated rows the lists above the centre pair every row of a voxel with
+            // the same representative, so their input gradient would scatter several rows
+            // into one target. It is accumulated through the mirrored list below the
+            // centre instead, where the lists pair representatives only: the gradient of the
+            // mirrored tap is the mirrored filter applied to the voxel sums dout_agg.
+            if (!rows_repeat || i < kv_center){{
+                gemm_tuner.run_with_tuned_result(
+                    tuned_res_dgrad,
+                    out_bp,
+                    filter_i,
+                    din,
+                    false,
+                    !is_KC_not_CK,
+                    false,
+                    arch,
+                    stream_int,
+                    sac_shuffle_type,
+                    out_indices,
+                    tv::Tensor(),
+                    inp_indices,
+                    {AlgoHint.BackwardInput.value},
+                    1.0,
+                    beta);
+                if (rows_repeat){{
+                    gemm_tuner.run_with_tuned_result(
+                        tuned_res_dgrad,
+                        dout_agg,
+                        filters.select(kv_dim, kv - 1 - i),
+                        din,
+                        false,
+                        !is_KC_not_CK,
+                        false,
+                        arch,
+                        stream_int,
+                        sac_shuffle_type,
+                        inp_indices,
+                        tv::Tensor(),
+                        out_indices,
+                        {AlgoHint.BackwardInput.value},
+                        1.0,
+                        1.0);
+                }}
+            }}
             tv::Tensor a = out_bp;
             tv::Tensor b = features;
             tv::Tensor a_inds = out_indices;
@@ -2139,12 +2270,15 @@ class ConvGemmOps(pccm.ParameterizedClass):
 
         constexpr auto kForwardInt = static_cast<int>(tv::gemm::ConvOpType::kForward);
         constexpr auto kChannelLastInt = static_cast<int>(tv::gemm::ConvLayoutType::kChannelLast);
+        // The cache key carries the dynamic-mask flag (kernel volume > 32). Looking it
+        // up without the flag returned a kernel tuned for a small kernel volume, which
+        // then silently produced wrong results for a large one.
         auto tuned_res_exist = conv_tuner.get_tuned_algo(
             kForwardInt,
             int(features.dtype()),
             int(filters.dtype()),
             int(out_features.dtype()),
-            out_channel, in_channel, arch);
+            out_channel, in_channel, arch, -1, kv > 32);
         auto tune_res = std::get<0>(tuned_res_exist);
         auto exists = std::get<1>(tuned_res_exist);
         if (!exists){{
@@ -2266,6 +2400,13 @@ class ConvGemmOps(pccm.ParameterizedClass):
         code.arg("auto_fp32_accum", "bool", "true")
         code.arg("fp32_accum", "bool", "false")
         code.arg("use_tf32", "bool", "true")
+        # submanifold convolution with rows that repeat a voxel: at every representative the
+        # sum of out_bp over the other rows of its voxel, and the forward masks of every split
+        # restricted to the offsets above the centre (empty otherwise)
+        code.arg("dout_rest", "tv::Tensor", "tv::Tensor()",
+                 "cumm.tensorview.Tensor = Tensor()")
+        code.arg("pair_mask_rest_splits", "std::vector<tv::Tensor>",
+                 "std::vector<tv::Tensor>()", "List[cumm.tensorview.Tensor] = []")
 
         if CUMM_CPU_ONLY_BUILD:
             code.raw(f"TV_THROW_RT_ERR(\"not implemented for cpu!!!\")")
@@ -2304,18 +2445,19 @@ class ConvGemmOps(pccm.ParameterizedClass):
 
         // auto arch = get_compute_capability();
 
+        // see implicit_gemm: the dynamic-mask flag is part of the cache key
         auto dgrad_tuned_res_exist = conv_tuner.get_tuned_algo(
             kBackwardInputInt,
             int(din.dtype()),
             int(filters.dtype()),
             int(out_bp.dtype()),
-            out_channel, in_channel, arch);
+            out_channel, in_channel, arch, -1, kv > 32);
         auto wgrad_tuned_res_exist = conv_tuner.get_tuned_algo(
             kBackwardWeightInt,
             int(features.dtype()),
             int(dfilters.dtype()),
             int(out_bp.dtype()),
-            out_channel, in_channel, arch, mask_width);
+            out_channel, in_channel, arch, mask_width, kv > 32);
 
         auto dgrad_tune_res = std::get<0>(dgrad_tuned_res_exist);
         auto dgrad_exists = std::get<1>(dgrad_tuned_res_exist);
@@ -2434,6 +2576,36 @@ class ConvGemmOps(pccm.ParameterizedClass):
                 workspace, // workspace
                 false, // verbose
                 timer);
+        }}
+        if (!dout_rest.empty()){{
+            // Below the centre every row of a voxel gathers the same representative, so the
+            // representative's gradient at those offsets sums the gradients of all those
+            // rows. The backward table names one of them (the representative); the others,
+            // summed per voxel in dout_rest, are added by a second pass over those offsets.
+            // The backward reverses the forward masks, so the pre-masked forward masks keep
+            // the offsets above the centre.
+            TV_ASSERT_RT_ERR(is_subm, "dout_rest is defined for submanifold convolution only");
+            TV_ASSERT_RT_ERR(int(pair_mask_rest_splits.size()) == num_split, "one restricted mask per split expected");
+            for (int j = 0; j < num_split; ++j){{
+                conv_tuner.run_with_tuned_result(
+                    dgrad_tune_res,
+                    kBackwardInputInt,
+                    din,
+                    filters,
+                    dout_rest,
+                    pair_mask_rest_splits[j].type_view(tv::uint32),
+                    mask_argsort_fwd_splits[j],
+                    tv::Tensor(), // mask_output
+                    pair_bwd,
+                    true, // reverse_mask
+                    mask_ptr[j],
+                    -1, // mask_width
+                    1.0, 1.0,
+                    stream_int,
+                    tv::Tensor(), // workspace
+                    false, // verbose
+                    timer);
+            }}
         }}
 
         """)

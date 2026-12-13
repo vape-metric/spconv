@@ -56,6 +56,41 @@ else:
     _TORCH_CUSTOM_BWD = identity_decorator
 
 
+def rest_of_repeated_rows(grad_output: torch.Tensor,
+                          repeated_rows: Optional[torch.Tensor],
+                          repeated_offsets: Optional[torch.Tensor]):
+    """grad_output summed over the non-representative rows of every voxel that several rows
+    share, at its representative (see ops.repeated_row_segments); None when the rows are
+    unique or the segments were not computed."""
+    if repeated_rows is None or repeated_rows.numel() == 0:
+        return None
+    return ops.repeated_rows_rest_sum(grad_output, repeated_rows, repeated_offsets)
+
+
+class RepresentativeBroadcastFunction(Function):
+    """Every row that repeats a voxel takes the value of the voxel's representative (its
+    smallest row, the first row of its segment in (repeated_rows, repeated_offsets), see
+    ops.repeated_row_segments). The representative's gradient sums the gradients of all
+    rows of its voxel in a fixed order; the other rows get none."""
+    @staticmethod
+    def forward(ctx, features: torch.Tensor, repeated_rows: torch.Tensor,
+                repeated_offsets: torch.Tensor):
+        other_rows, other_representatives = ops.repeated_row_pairs(repeated_rows, repeated_offsets)
+        out = features.clone()
+        out[other_rows] = features[other_representatives]
+        ctx.save_for_backward(repeated_rows, repeated_offsets, other_rows)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output):
+        repeated_rows, repeated_offsets, other_rows = ctx.saved_tensors
+        grad = grad_output + ops.repeated_rows_rest_sum(grad_output, repeated_rows,
+                                                        repeated_offsets)
+        grad[other_rows] = 0
+        return grad, None, None
+
+
 class SparseConvFunction(Function):
     @staticmethod
     @_TORCH_CUSTOM_FWD
@@ -209,7 +244,9 @@ class SparseImplicitGemmFunction(Function):
                 bias: Optional[torch.Tensor] = None,
                 act_alpha: float = 0.0,
                 act_beta: float = 0.0,
-                act_type: tv.gemm.Activation = tv.gemm.Activation.None_):
+                act_type: tv.gemm.Activation = tv.gemm.Activation.None_,
+                repeated_rows: Optional[torch.Tensor] = None,
+                repeated_offsets: Optional[torch.Tensor] = None):
         try:
             out, mask_out, mask_width = ops.implicit_gemm(
                 features, filters, pair_fwd, pair_mask_fwd_splits,
@@ -239,6 +276,8 @@ class SparseImplicitGemmFunction(Function):
         ctx.masks = masks
         ctx.is_subm = is_subm
         ctx.fp32_accum = fp32_accum
+        ctx.repeated_rows = repeated_rows
+        ctx.repeated_offsets = repeated_offsets
         return out
 
     @staticmethod
@@ -257,6 +296,7 @@ class SparseImplicitGemmFunction(Function):
         is_subm = ctx.is_subm
         timer = ctx.timer
         fp32_accum = ctx.fp32_accum
+        dout_rest = rest_of_repeated_rows(grad_output, ctx.repeated_rows, ctx.repeated_offsets)
 
         try:
             input_bp, filters_bp = ops.implicit_gemm_backward(
@@ -274,7 +314,8 @@ class SparseImplicitGemmFunction(Function):
                 mask_width=mask_width,
                 is_subm=is_subm,
                 timer=timer,
-                fp32_accum=fp32_accum)
+                fp32_accum=fp32_accum,
+                dout_rest=dout_rest)
         except Exception as e:
             msg = "[Exception|implicit_gemm_backward]"
             msg += f"feat={features.shape},w={filters.shape},pair={pair_fwd.shape},"
@@ -286,7 +327,7 @@ class SparseImplicitGemmFunction(Function):
                  mask_argsort_bwd_splits, masks))
             raise e
 
-        None_9 = [None] * 16
+        None_9 = [None] * 18
         return (input_bp, filters_bp, *None_9)
 
 
@@ -304,10 +345,14 @@ class SubMConvFunction(Function):
                 bias: Optional[torch.Tensor] = None,
                 act_alpha: float = 0.0,
                 act_beta: float = 0.0,
-                act_type: tv.gemm.Activation = tv.gemm.Activation.None_):
+                act_type: tv.gemm.Activation = tv.gemm.Activation.None_,
+                repeated_rows: Optional[torch.Tensor] = None,
+                repeated_offsets: Optional[torch.Tensor] = None):
         ctx.save_for_backward(indice_pairs, indice_pair_num, features, filters)
         ctx.algo = algo
         ctx.timer = timer
+        ctx.repeated_rows = repeated_rows
+        ctx.repeated_offsets = repeated_offsets
         try:
             return ops.indice_conv(features,
                                    filters,
@@ -336,6 +381,7 @@ class SubMConvFunction(Function):
     def backward(ctx, grad_output):
         indice_pairs, indice_pair_num, features, filters = ctx.saved_tensors
         timer = ctx.timer
+        dout_rest = rest_of_repeated_rows(grad_output, ctx.repeated_rows, ctx.repeated_offsets)
         try:
             input_bp, filters_bp = ops.indice_conv_backward(features,
                                                             filters,
@@ -345,7 +391,8 @@ class SubMConvFunction(Function):
                                                             False,
                                                             True,
                                                             algo=ctx.algo,
-                                                            timer=timer)
+                                                            timer=timer,
+                                                            dout_rest=dout_rest)
         except Exception as e:
             msg = "[Exception|indice_conv_backward|subm]"
             msg += f"feat={features.shape},w={filters.shape},pair={indice_pairs.shape},"
@@ -354,17 +401,21 @@ class SubMConvFunction(Function):
             spconv_save_debug_data((indice_pairs, indice_pair_num))
             raise e
 
-        return input_bp, filters_bp, None, None, None, None, None, None, None, None, None
+        return (input_bp, filters_bp, None, None, None, None, None, None, None, None, None,
+                None, None)
 
 
 class SparseMaxPoolFunction(Function):
     @staticmethod
     @_TORCH_CUSTOM_FWD
     def forward(ctx, features, indice_pairs, indice_pair_num,
-                num_activate_out):
+                num_activate_out, repeated_rows: Optional[torch.Tensor] = None,
+                repeated_offsets: Optional[torch.Tensor] = None):
         out = ops.indice_maxpool(features, indice_pairs, indice_pair_num,
                                  num_activate_out)
         ctx.save_for_backward(indice_pairs, indice_pair_num, features, out)
+        ctx.repeated_rows = repeated_rows
+        ctx.repeated_offsets = repeated_offsets
         return out
 
     @staticmethod
@@ -372,29 +423,47 @@ class SparseMaxPoolFunction(Function):
     @_TORCH_CUSTOM_BWD
     def backward(ctx, grad_output):
         indice_pairs, indice_pair_num, features, out = ctx.saved_tensors
-        input_bp = ops.indice_maxpool_backward(features, out, grad_output,
-                                               indice_pairs, indice_pair_num)
-        return input_bp, None, None, None
+        if ctx.repeated_rows is not None and ctx.repeated_rows.numel() > 0:
+            # submanifold pool with rows that repeat a voxel: several rows of a list read
+            # one input, which the scatter kernel would race on
+            gather_table = ops.gather_table_from_pairs(indice_pairs, indice_pair_num, out.shape[0])
+            input_bp = ops.subm_maxpool_backward_repeated(features, out, grad_output, gather_table,
+                                                          ctx.repeated_rows, ctx.repeated_offsets)
+        else:
+            input_bp = ops.indice_maxpool_backward(features, out, grad_output,
+                                                   indice_pairs, indice_pair_num)
+        return input_bp, None, None, None, None, None
 
 
 class SparseMaxPoolImplicitGemmFunction(Function):
     @staticmethod
     @_TORCH_CUSTOM_FWD
     def forward(ctx, features: torch.Tensor, indice_pairs_fwd: torch.Tensor,
-                indice_pairs_bwd: torch.Tensor, num_activate_out: int):
+                indice_pairs_bwd: torch.Tensor, num_activate_out: int,
+                repeated_rows: Optional[torch.Tensor] = None,
+                repeated_offsets: Optional[torch.Tensor] = None):
         out = ops.indice_maxpool_implicit_gemm(features, indice_pairs_fwd,
                                                num_activate_out)
-        ctx.save_for_backward(indice_pairs_bwd, features, out)
+        ctx.save_for_backward(indice_pairs_fwd, indice_pairs_bwd, features, out)
+        ctx.repeated_rows = repeated_rows
+        ctx.repeated_offsets = repeated_offsets
         return out
 
     @staticmethod
     @once_differentiable
     @_TORCH_CUSTOM_BWD
     def backward(ctx, grad_output):
-        indice_pairs_bwd, features, out = ctx.saved_tensors
-        input_bp = ops.indice_maxpool_implicit_gemm_backward(
-            features, out, grad_output, indice_pairs_bwd)
-        return input_bp, None, None, None
+        indice_pairs_fwd, indice_pairs_bwd, features, out = ctx.saved_tensors
+        if ctx.repeated_rows is not None and ctx.repeated_rows.numel() > 0:
+            # submanifold pool with rows that repeat a voxel: the backward table names one
+            # reading row per input and offset, and several rows of a voxel read it
+            input_bp = ops.subm_maxpool_backward_repeated(features, out, grad_output,
+                                                          indice_pairs_fwd.long(),
+                                                          ctx.repeated_rows, ctx.repeated_offsets)
+        else:
+            input_bp = ops.indice_maxpool_implicit_gemm_backward(
+                features, out, grad_output, indice_pairs_bwd)
+        return input_bp, None, None, None, None, None
 
 
 class SparseAvgPoolImplicitGemmFunction(Function):
@@ -427,6 +496,7 @@ indice_subm_conv = SubMConvFunction.apply
 indice_maxpool = SparseMaxPoolFunction.apply
 indice_maxpool_implicit_gemm = SparseMaxPoolImplicitGemmFunction.apply
 indice_avgpool_implicit_gemm = SparseAvgPoolImplicitGemmFunction.apply
+representative_broadcast = RepresentativeBroadcastFunction.apply
 
 
 def _indice_to_scalar(indices: torch.Tensor, shape: List[int]):

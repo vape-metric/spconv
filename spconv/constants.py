@@ -119,3 +119,6 @@ SPCONV_ALLOW_TF32 = False
 SPCONV_INT8_DEBUG = os.getenv("SPCONV_INT8_DEBUG", "0") == "1"
 
 SPCONV_DO_SORT = os.getenv("SPCONV_DO_SORT", "1") == "1"
+# 1: the C++ tuners time only the kernels that sum in the same order as a canonical one and
+# take a fixed split-K count, so two processes get the same floating-point sums.
+SPCONV_DETERMINISTIC_TUNER = os.getenv("SPCONV_DETERMINISTIC_TUNER", "0") == "1"

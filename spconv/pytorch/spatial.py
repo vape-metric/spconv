@@ -22,24 +22,18 @@ from torch.nn import init
 from torch.nn.parameter import Parameter
 
 from spconv import pytorch as spconv
+from spconv.pytorch import ops
 from spconv.pytorch.modules import SparseModule
 
 
 class RemoveDuplicate(SparseModule):
+    """Keeps one row per voxel, its representative (the smallest row, the one the convolutions
+    read), in the input's row order."""
     def forward(self, x: spconv.SparseConvTensor):
-        inds = x.indices
-        spatial_shape = [x.batch_size, *x.spatial_shape]
-        spatial_stride = [0] * len(spatial_shape)
-        val = 1
-        for i in range(inds.shape[1] - 1, -1, -1):
-            spatial_stride[i] = val
-            val *= spatial_shape[i]
-        indices_index = inds[:, -1]
-        for i in range(len(spatial_shape) - 1):
-            indices_index += spatial_stride[i] * inds[:, i]
-        _, unique_inds = torch.unique(indices_index)
-        new_inds = inds[unique_inds]
-        new_features = x.features[unique_inds]
-        res = spconv.SparseConvTensor(new_features, new_inds, x.spatial_shape,
-                                      x.batch_size, x.grid)
+        rows, offsets = ops.repeated_row_segments(x.indices, x.batch_size, list(x.spatial_shape))
+        repeats, _ = ops.repeated_row_pairs(rows, offsets)
+        keep = torch.ones(x.indices.shape[0], dtype=torch.bool, device=x.indices.device)
+        keep[repeats] = False
+        res = spconv.SparseConvTensor(x.features[keep.to(x.features.device)], x.indices[keep],
+                                      x.spatial_shape, x.batch_size, x.grid)
         return res

@@ -58,6 +58,18 @@ def _apply_act(x: torch.Tensor, act_type: tv.gemm.Activation, act_alpha: float,
         raise NotImplementedError
 
 
+def broadcast_to_repeated_rows(features: torch.Tensor, datas, batch_size: int):
+    """Output of an inverse convolution, whose rows are the input rows of its couple (datas):
+    the couple read a voxel through its representative only, so every row of the voxel takes
+    the representative's value (Fsp.representative_broadcast)."""
+    if datas.repeated_rows is None:
+        datas.repeated_rows, datas.repeated_offsets = ops.repeated_row_segments(
+            datas.indices, batch_size, datas.spatial_shape)
+    if datas.repeated_rows.numel() == 0:
+        return features
+    return Fsp.representative_broadcast(features, datas.repeated_rows, datas.repeated_offsets)
+
+
 class SparseConvolutionBase:
 
     def __init__(self,
@@ -285,7 +297,7 @@ class SparseConvolutionBase:
                                 indices, batch_size, spatial_shape, algo,
                                 self.kernel_size, self.stride, self.padding,
                                 self.dilation, self.output_padding, self.subm,
-                                self.transposed)
+                                self.transposed, order_pairs=torch.is_grad_enabled())
                         except Exception as e:
                             msg = "[Exception|native_pair]"
                             msg += f"indices={indices.shape},bs={batch_size},ss={spatial_shape},"
@@ -312,11 +324,17 @@ class SparseConvolutionBase:
                                                  ksize=self.kernel_size,
                                                  stride=self.stride,
                                                  padding=self.padding,
-                                                 dilation=self.dilation)
+                                                 dilation=self.dilation,
+                                                 pairs_ordered=torch.is_grad_enabled())
                         if self.indice_key is not None:
                             msg = f"your indice key {self.indice_key} already exists in this sparse tensor."
                             assert self.indice_key not in indice_dict, msg
                             indice_dict[self.indice_key] = indice_data
+                if datas is not None and not datas.pairs_ordered and torch.is_grad_enabled():
+                    # reused lists built without gradients: the weight gradient sums them in order
+                    ops.order_native_pairs(datas.indice_pairs, datas.indice_pair_num,
+                                           datas.out_indices.shape[0])
+                    datas.pairs_ordered = True
                 if input.benchmark:
                     torch.cuda.synchronize()
                     t = time.time()
@@ -324,10 +342,13 @@ class SparseConvolutionBase:
                 if indice_pairs.device != features.device:
                     indice_pairs_calc = indice_pairs.to(features.device)
                 if self.subm:
+                    repeated_rows, repeated_offsets = ops.subm_repeated_rows(
+                        features, indices, batch_size, spatial_shape, indice_dict.get(self.indice_key))
                     out_features = Fsp.indice_subm_conv(
                         features, weight, indice_pairs_calc, indice_pair_num,
                         outids.shape[0], algo, input._timer, bias_for_infer,
-                        act_alpha, act_beta, act_type)
+                        act_alpha, act_beta, act_type, repeated_rows,
+                        repeated_offsets)
                 else:
                     if self.inverse:
                         out_features = Fsp.indice_inverse_conv(
@@ -335,11 +356,12 @@ class SparseConvolutionBase:
                             indice_pair_num, outids.shape[0], algo,
                             input._timer, bias_for_infer, act_alpha, act_beta,
                             act_type)
+                        out_features = broadcast_to_repeated_rows(out_features, datas, batch_size)
                     else:
                         out_features = Fsp.indice_conv(
                             features, weight, indice_pairs_calc,
                             indice_pair_num, outids.shape[0], algo,
-                            input._timer, bias_for_infer, act_type, act_beta,
+                            input._timer, bias_for_infer, act_alpha, act_beta,
                             act_type)
             else:
                 datas = input.find_indice_pair(self.indice_key)
@@ -396,7 +418,8 @@ class SparseConvolutionBase:
                                     transpose=self.transposed,
                                     is_train=(not self.subm) or training,
                                     alloc=input.thrust_allocator,
-                                    timer=input._timer)
+                                    timer=input._timer,
+                                    return_rows_repeat=True)
                             except Exception as e:
                                 msg = "[Exception|implicit_gemm_pair]"
                                 msg += f"indices={indices.shape},bs={batch_size},ss={spatial_shape},"
@@ -438,7 +461,8 @@ class SparseConvolutionBase:
                                 ksize=self.kernel_size,
                                 stride=self.stride,
                                 padding=self.padding,
-                                dilation=self.dilation)
+                                dilation=self.dilation,
+                                rows_repeat=res[9])
                             msg = f"your indice key {self.indice_key} already exists in this sparse tensor."
                             assert self.indice_key not in indice_dict, msg
                             indice_dict[self.indice_key] = indice_data
@@ -453,13 +477,18 @@ class SparseConvolutionBase:
                 #     weight_cur = self._int8_weight
                 #     bias_cur = self._int8_bias
                 if training:
+                    repeated_rows, repeated_offsets = None, None
+                    if self.subm:
+                        repeated_rows, repeated_offsets = ops.subm_repeated_rows(
+                            features, indices, batch_size, spatial_shape,
+                            indice_dict.get(self.indice_key))
                     out_features = Fsp.implicit_gemm(
                         features, weight_cur, pair_fwd, pair_bwd,
                         pair_mask_fwd_splits, pair_mask_bwd_splits,
                         mask_argsort_fwd_splits, mask_argsort_bwd_splits,
                         num_activate_out, masks, training, self.subm,
                         input._timer, self.fp32_accum, bias_cur, act_alpha,
-                        act_beta, act_type)
+                        act_beta, act_type, repeated_rows, repeated_offsets)
                 else:
                     output_dtype = None
                     if output_scale is None:
@@ -488,6 +517,8 @@ class SparseConvolutionBase:
                         if add_input is not None else None,
                         output_add_scale=output_add_scale,
                         output_dtype=output_dtype)
+                if self.inverse:
+                    out_features = broadcast_to_repeated_rows(out_features, datas, batch_size)
 
         if bias_for_training is not None:
             out_features += bias_for_training

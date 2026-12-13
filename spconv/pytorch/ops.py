@@ -22,7 +22,7 @@ import numpy as np
 import spconv
 from spconv.core import AlgoHint, ConvAlgo
 from typing import Dict, List, Optional, Union
-from spconv.pytorch.core import ThrustSortAllocator
+from spconv.pytorch.core import ThrustSortAllocator, unique_row_segments
 from spconv.pytorch.cppcore import _TORCH_DTYPE_TO_TV, TorchAllocator, torch_tensor_to_tv, get_current_stream, get_arch, TorchSpconvMatmul
 from spconv.core_cc.csrc.sparse.all import SpconvOps
 from spconv.core_cc.csrc.sparse.alloc import ExternalAllocator
@@ -140,7 +140,10 @@ def get_indice_pairs(indices: torch.Tensor,
                      out_padding: List[int],
                      subm: bool = False,
                      transpose: bool = False,
-                     num_out_act_bound: int = -1):
+                     num_out_act_bound: int = -1,
+                     order_pairs: bool = True):
+    """order_pairs: order every list by output row (see order_native_pairs)."""
+    indices = indices.contiguous()  # the generators read rows of ndim + 1 ints
     # torch.cuda.synchronize()
     # t = time.time()
     # stream = get_current_stream()
@@ -159,7 +162,7 @@ def get_indice_pairs(indices: torch.Tensor,
                                                  algo.value, ksize, stride,
                                                  padding, dilation,
                                                  out_padding, subm, transpose,
-                                                 stream)
+                                                 stream, order_pairs=order_pairs)
         if subm:
             out_inds = indices
         else:
@@ -343,7 +346,8 @@ def get_indice_pairs_implicit_gemm(
         timer: CUDAKernelTimer = CUDAKernelTimer(False),
         num_out_act_bound: int = -1,
         direct_table: bool = SPCONV_USE_DIRECT_TABLE,
-        do_sort=SPCONV_DO_SORT):
+        do_sort=SPCONV_DO_SORT,
+        return_rows_repeat: bool = False):
     """
     Why return tuple? because pytorch seems don't support custom object in autograd.
     return: (
@@ -356,10 +360,14 @@ def get_indice_pairs_implicit_gemm(
         mask_argsort_fwd_splits,
         mask_argsort_bwd_splits, # torch.Tensor() if subm or inference mode
         masks,
+        rows_repeat, # with return_rows_repeat only: for a regular conv with is_train from the
+                     # Python generator, whether two input rows of one voxel met in a pair
+                     # slot; else None (unknown)
     )
     direct_table: a hash-based regular conv pair gen algo to avoid unique operation.
     runs faster than pytorch unique with num_voxel < 1000k.
     """
+    indices = indices.contiguous()  # the generators read rows of ndim + 1 ints
     stream = get_current_stream()
     if SPCONV_CPP_INDICE_PAIRS_IGEMM:
         thalloc = TorchAllocator(indices.device)
@@ -410,7 +418,8 @@ def get_indice_pairs_implicit_gemm(
                 assert pair.shape[0] == 2
                 pair_bwd = pair[1]
             return (out_inds, indice_num_per_loc, pair[0], pair_bwd,
-                    pair_mask_in_splits, [], mask_argsort_in_splits, [], masks)
+                    pair_mask_in_splits, [], mask_argsort_in_splits, [], masks) + \
+                ((None, ) if return_rows_repeat else ())
         else:
             pair_bwd = thalloc.allocated.get(AllocKeys.PairBwd, torch.Tensor())
             pair_fwd = thalloc.allocated[AllocKeys.PairFwd]
@@ -439,7 +448,8 @@ def get_indice_pairs_implicit_gemm(
             ]
             return (out_inds, indice_num_per_loc, pair_fwd, pair_bwd,
                     pair_mask_fwd_splits, pair_mask_bwd_splits,
-                    mask_argsort_fwd_splits, mask_argsort_bwd_splits, masks)
+                    mask_argsort_fwd_splits, mask_argsort_bwd_splits, masks) + \
+                ((None, ) if return_rows_repeat else ())
     assert indices.is_cuda, "implicit gemm only support cuda"
     ndim = indices.shape[1] - 1
     kv: int = functools.reduce(lambda x, y: x * y, ksize, 1)
@@ -558,11 +568,12 @@ def get_indice_pairs_implicit_gemm(
             mask_argsort[i] for i in range(mask_split_count)
         ]
         if is_train:
-            return (out_inds, indice_num_per_loc, pair[0], pair[1],
-                    pair_mask_in_splits, [], mask_argsort_in_splits, [], masks)
+            res = (out_inds, indice_num_per_loc, pair[0], pair[1],
+                   pair_mask_in_splits, [], mask_argsort_in_splits, [], masks)
         else:
-            return (out_inds, indice_num_per_loc, pair[0], torch.Tensor(),
-                    pair_mask_in_splits, [], mask_argsort_in_splits, [], masks)
+            res = (out_inds, indice_num_per_loc, pair[0], torch.Tensor(),
+                   pair_mask_in_splits, [], mask_argsort_in_splits, [], masks)
+        return res + ((None, ) if return_rows_repeat else ())
     else:
         max_num_act = SpconvOps.get_handcrafted_max_act_out(
             indices.shape[0], ksize, stride, padding, dilation)
@@ -630,6 +641,18 @@ def get_indice_pairs_implicit_gemm(
                                                     uniq_cnt_tv,
                                                     indice_pairs_uniq_tv,
                                                     num_out_act_bound, stream)
+                # the table hands out output indices in thread order; sort the unique keys
+                # so that assign_output_direct_hash numbers the outputs in key order (without
+                # an output bound unique_hash returns their number)
+                num_unique_direct = num_act_out if num_out_act_bound <= 0 else int(uniq_cnt.item())
+                sorted_keys = torch.empty((num_unique_direct, ),
+                                          dtype=indice_dtype,
+                                          device=indices.device)
+                num_cells = batch_size * functools.reduce(lambda x, y: x * y, out_shape, 1)
+                if alloc is None:
+                    alloc = ThrustSortAllocator(indices.device)
+                SpconvOps.sort_keys_radix(indice_pairs_uniq_tv, torch_tensor_to_tv(sorted_keys),
+                                          num_unique_direct, num_cells, alloc.alloc, stream)
                 uniq_out_indices_offset_tv = indice_pairs_uniq_tv
                 raw_out_indices_offset_tv = indice_pairs_uniq_bkp_tv
             else:
@@ -671,6 +694,9 @@ def get_indice_pairs_implicit_gemm(
         if not direct_table:
             hashdata = _HashData(out_inds.shape[0], use_int64_hash_k,
                                  indices.device)
+        # set by stage 2 when input rows that share a voxel meet (training tables only)
+        repeated = torch.zeros(1, dtype=torch.int32, device=indices.device) if is_train else None
+        repeated_tv = torch_tensor_to_tv(repeated) if is_train else tv.Tensor()
 
         # hashdata = torch.empty((out_inds.shape[0] * 2, ),
         #                        dtype=torch.int64,
@@ -680,7 +706,7 @@ def get_indice_pairs_implicit_gemm(
         with timer.record(f"gen_conv_inds_stage2_{num_act_out}", stream):
             stage2_fn = SpconvOps.generate_conv_inds_mask_stage2
             if direct_table:
-                SpconvOps.assign_output_direct_hash(indice_pairs_uniq_tv,
+                SpconvOps.assign_output_direct_hash(torch_tensor_to_tv(sorted_keys),
                                                     out_inds_tv,
                                                     batch_size=batch_size,
                                                     output_dims=out_shape,
@@ -689,7 +715,10 @@ def get_indice_pairs_implicit_gemm(
                                                     stride=stride,
                                                     padding=padding,
                                                     dilation=dilation,
-                                                    stream_int=stream)
+                                                    stream_int=stream,
+                                                    hashdata_k=hashdata.hashdata_k_tv,
+                                                    hashdata_v=hashdata.hashdata_v_tv,
+                                                    num_unique=num_unique_direct)
                 stage2_fn = SpconvOps.generate_conv_inds_stage2_mask_direct_table
 
             stage2_fn(inds_tv,
@@ -711,7 +740,8 @@ def get_indice_pairs_implicit_gemm(
                       padding=padding,
                       dilation=dilation,
                       transposed=transpose,
-                      stream_int=stream)
+                      stream_int=stream,
+                      repeated=repeated_tv)
         mask_argsort_fwd = torch.empty((mask_split_count, out_inds.shape[0]),
                                        dtype=torch.int32,
                                        device=indices.device)
@@ -803,9 +833,169 @@ def get_indice_pairs_implicit_gemm(
             mask_argsort_fwd[i] for i in range(mask_split_count)
         ]
 
-        return (out_inds, indice_num_per_loc, pair_fwd, pair_bwd,
-                pair_mask_fwd_splits, pair_mask_bwd_splits,
-                mask_argsort_fwd_splits, mask_argsort_bwd_splits, masks)
+        res = (out_inds, indice_num_per_loc, pair_fwd, pair_bwd,
+               pair_mask_fwd_splits, pair_mask_bwd_splits,
+               mask_argsort_fwd_splits, mask_argsort_bwd_splits, masks)
+        if not return_rows_repeat:
+            return res
+        # the thrust mask sorts above (do_sort, the default) synchronized the stream, so this
+        # read waits for nothing
+        return res + (bool(repeated.item()) if is_train else None, )
+
+
+def order_native_pairs(indice_pairs: torch.Tensor, indice_pair_num: torch.Tensor,
+                       num_activate_out: int):
+    """Orders the Native pair lists by output row in place, as get_indice_pairs does with
+    order_pairs. The CUDA generators fill a list in thread order, which changes from call to
+    call; the forward and the input gradient do not depend on the order, the weight gradient
+    sums the list in it. The CPU generator fills the lists in order."""
+    if not indice_pairs.is_cuda:
+        return
+    SpconvOps.sort_pairs_by_output(torch_tensor_to_tv(indice_pairs),
+                                   torch_tensor_to_tv(indice_pair_num), num_activate_out,
+                                   TorchAllocator(indice_pairs.device), get_current_stream())
+
+
+def has_repeated_voxel_rows(indices: torch.Tensor, batch_size: int,
+                            spatial_shape: List[int]) -> bool:
+    """Whether several rows of a CUDA indices tensor share a voxel: one pass of the pair
+    generators' voxel hash, no sort."""
+    num_rows = indices.shape[0]
+    if num_rows == 0:
+        return False
+    indices = indices.contiguous()  # named, so it outlives the tv view, which does not own it
+    volume = functools.reduce(lambda x, y: x * y, spatial_shape, 1) * batch_size
+    key_dtype = torch.int64 if volume >= INT32_MAX else torch.int32
+    hash_k = torch.empty((num_rows * 2, ), dtype=key_dtype, device=indices.device)
+    hash_v = torch.empty((num_rows * 2, ), dtype=torch.int32, device=indices.device)
+    row_is_representative = torch.empty((num_rows, ), dtype=torch.int32, device=indices.device)
+    SpconvOps.generate_representative_rows(torch_tensor_to_tv(indices),
+                                           torch_tensor_to_tv(hash_k),
+                                           torch_tensor_to_tv(hash_v),
+                                           torch_tensor_to_tv(row_is_representative),
+                                           batch_size, list(spatial_shape),
+                                           get_current_stream())
+    return bool((row_is_representative == 0).any())
+
+
+def repeated_row_segments(indices: torch.Tensor, batch_size: int, spatial_shape: List[int]):
+    """Rows of the voxels that several rows share, grouped per voxel in CSR form.
+
+    Returns int32 (rows, offsets) on the indices' device: the rows of every shared voxel,
+    ascending, so that a voxel's first row is its representative (the smallest row, the one
+    the pair tables name), and the [voxels + 1] offsets that delimit the voxels. rows is
+    empty and offsets is [0] when every voxel has one row.
+    """
+    if indices.is_cuda and not has_repeated_voxel_rows(indices, batch_size, spatial_shape):
+        return unique_row_segments(indices.device)
+    coords = indices.to(torch.int64)
+    key = coords[:, 0]
+    for dim, size in enumerate(spatial_shape):
+        key = key * int(size) + coords[:, dim + 1]
+    inverse, counts = torch.unique(key, return_inverse=True, return_counts=True)[1:]
+    shared = counts > 1
+    order = torch.argsort(inverse, stable=True)
+    rows = order[shared[inverse[order]]].to(torch.int32)
+    offsets = torch.cat([
+        torch.zeros(1, dtype=torch.int64, device=indices.device),
+        torch.cumsum(counts[shared], 0)
+    ])
+    return rows, offsets.to(torch.int32)
+
+
+def subm_repeated_rows(features: torch.Tensor, indices: torch.Tensor, batch_size: int,
+                       spatial_shape: List[int], datas=None):
+    """repeated_row_segments for the backward of a submanifold layer that computes an input
+    gradient on CUDA, cached in the layer's indice data (datas); else (None, None)."""
+    if not (features.is_cuda and features.requires_grad and torch.is_grad_enabled()):
+        return None, None
+    if datas is None:
+        return repeated_row_segments(indices, batch_size, spatial_shape)
+    if datas.repeated_rows is None:
+        datas.repeated_rows, datas.repeated_offsets = repeated_row_segments(
+            indices, batch_size, spatial_shape)
+    return datas.repeated_rows, datas.repeated_offsets
+
+
+def repeated_row_pairs(rows: torch.Tensor, offsets: torch.Tensor):
+    """For (rows, offsets) of repeated_row_segments: every row that is not its voxel's
+    representative, and that representative, as int64 index tensors."""
+    starts = offsets[:-1].long()
+    lengths = offsets[1:].long() - starts
+    rows = rows.long()
+    representatives = rows[starts].repeat_interleave(lengths)
+    first = torch.zeros(rows.shape[0], dtype=torch.bool, device=rows.device)
+    first[starts] = True
+    return rows[~first], representatives[~first]
+
+
+def repeated_rows_rest_sum(values: torch.Tensor, rows: torch.Tensor,
+                           offsets: torch.Tensor):
+    """At the representative of every voxel of (rows, offsets), the sum of values over the
+    voxel's other rows in a fixed order; zero elsewhere."""
+    values = values.contiguous()
+    if not values.is_cuda:
+        other_rows, other_representatives = repeated_row_pairs(rows, offsets)
+        return torch.index_add(torch.zeros_like(values), 0, other_representatives,
+                               values[other_rows])
+    out = torch.zeros_like(values)
+    SpconvOps.repeated_rows_rest_sum(torch_tensor_to_tv(out),
+                                     torch_tensor_to_tv(values),
+                                     torch_tensor_to_tv(rows),
+                                     torch_tensor_to_tv(offsets),
+                                     get_current_stream())
+    return out
+
+
+def gather_table_from_pairs(indice_pairs: torch.Tensor, indice_pair_num: torch.Tensor,
+                            num_activate_out: int):
+    """[kv, num_activate_out] int64 from Native pair lists: per kernel offset and output row,
+    the input row it reads (-1: none). A list names every output at most once."""
+    kv = indice_pairs.shape[1]
+    table = torch.full((kv, num_activate_out), -1, dtype=torch.int64,
+                       device=indice_pairs.device)
+    for offset, nhot in enumerate(indice_pair_num.cpu().tolist()):
+        if nhot > 0:
+            table[offset, indice_pairs[1, offset, :nhot].long()] = indice_pairs[0, offset, :nhot].long()
+    return table
+
+
+def subm_maxpool_backward_repeated(features: torch.Tensor, out_features: torch.Tensor,
+                                   out_bp: torch.Tensor, gather_table: torch.Tensor,
+                                   repeated_rows: torch.Tensor,
+                                   repeated_offsets: torch.Tensor):
+    """Input gradient of a submanifold max pool whose rows repeat voxels, in a fixed order.
+
+    gather_table [kv, N]: per kernel offset and output row, the input row it reads (-1: none).
+    Every row reads itself at the centre. Through another offset an input is read by the rows
+    of one voxel only, among them the representative, which reads every offset any row of its
+    voxel reads; their terms are summed per voxel and added through the representative."""
+    kv = gather_table.shape[0]
+    out_bp = out_bp.contiguous()
+    other_rows, _ = repeated_row_pairs(repeated_rows, repeated_offsets)
+    is_representative = torch.ones(features.shape[0], dtype=torch.bool, device=features.device)
+    is_representative[other_rows] = False
+    zero = torch.zeros((), dtype=out_bp.dtype, device=out_bp.device)
+    din = torch.where(features == out_features, out_bp, zero)
+    for offset in range(kv):
+        if offset == kv // 2:
+            continue
+        src = gather_table[offset]
+        valid = src >= 0
+        src = src.clamp(min=0)
+        terms = torch.where(valid[:, None] & (features[src] == out_features), out_bp, zero)
+        voxel_terms = terms + repeated_rows_rest_sum(terms, repeated_rows, repeated_offsets)
+        readers = torch.nonzero(valid & is_representative).flatten()
+        din = din.index_add(0, src[readers], voxel_terms[readers])
+    return din
+
+
+def offsets_above_centre_mask(kv: int, device: torch.device):
+    """Per 32-bit mask word, the bits of the kernel offsets above the centre, as int32."""
+    words = np.zeros(div_up(kv, 32), dtype=np.uint32)
+    for offset in range(kv // 2 + 1, kv):
+        words[offset // 32] |= np.uint32(1) << np.uint32(offset % 32)
+    return torch.from_numpy(words.view(np.int32)).to(device)
 
 
 def indice_conv(features: torch.Tensor,
@@ -962,8 +1152,6 @@ def indice_conv(features: torch.Tensor,
         for i, nhot in enumerate(indice_pair_num_cpu):
             if subm and i == kv_center:
                 continue
-            if subm and i > kv_center:
-                nhot = indice_pair_num_cpu[kv - i - 1]
             if nhot <= 0:
                 continue
             inp_indices = pair_in[i].slice_first_axis(0, nhot)
@@ -1050,8 +1238,6 @@ def indice_conv(features: torch.Tensor,
         for i, nhot in enumerate(indice_pair_num_cpu):
             if subm and i == kv_center:
                 continue
-            if subm and i > kv_center:
-                nhot = indice_pair_num_cpu[kv - i - 1]
             if nhot <= 0:
                 continue
             inp_indices = pair_in[i].slice_first_axis(0, nhot)
@@ -1108,7 +1294,10 @@ def indice_conv_backward(features: torch.Tensor,
                          inverse: bool = False,
                          subm: bool = False,
                          algo: ConvAlgo = ConvAlgo.Native,
-                         timer: CUDAKernelTimer = CUDAKernelTimer(False)):
+                         timer: CUDAKernelTimer = CUDAKernelTimer(False),
+                         dout_rest: Optional[torch.Tensor] = None):
+    """dout_rest: repeated_rows_rest_sum of out_bp, for a submanifold convolution on CUDA
+    whose rows repeat voxels."""
     # print(out_bp.mean(), out_bp.max(), out_bp.min())
     filters_shape = filters.shape
     # TODO handle this in nn.Module to make sure features in backward is contiguous
@@ -1139,15 +1328,23 @@ def indice_conv_backward(features: torch.Tensor,
         if features.is_cuda:
             stream = get_current_stream()
             arch = get_arch()
+        dout_agg_tv = tv.Tensor()
+        if dout_rest is not None:
+            assert subm and features.is_cuda, "dout_rest is defined for submanifold convolution on CUDA only"
+            dout_agg = (out_bp + dout_rest).contiguous()
+            dout_agg_tv = torch_tensor_to_tv(dout_agg)
         ConvGemmOps.indice_conv_backward(alloc, ext_mm, GEMM_CPP,
                                          ALL_WEIGHT_IS_KRSC, FILTER_HWIO,
                                          features_tv, filters_tv, out_bp_tv,
                                          indice_pairs_tv, indice_pair_num_tv,
                                          arch, inverse, subm, algo.value,
-                                         stream, use_tf32=constants.SPCONV_ALLOW_TF32)
+                                         stream, use_tf32=constants.SPCONV_ALLOW_TF32,
+                                         dout_agg=dout_agg_tv)
         din = alloc.allocated[AllocKeys.DIn]
         df = alloc.allocated[AllocKeys.DFilters]
         return din, df
+    if dout_rest is not None:
+        raise NotImplementedError("the repeated-row gradient correction needs the C++ backward (SPCONV_CPP_GEMM)")
 
     if not ALL_WEIGHT_IS_KRSC:
         kv_dim = 0
@@ -1225,8 +1422,6 @@ def indice_conv_backward(features: torch.Tensor,
         for i, nhot in enumerate(indice_pair_num_cpu):
             if subm and i == kv_center:
                 continue
-            if subm and i > kv_center:
-                nhot = indice_pair_num_cpu[kv - i - 1]
             if nhot <= 0:
                 continue
             inp_indices = pair_in[i].slice_first_axis(0, nhot)
@@ -1386,8 +1581,6 @@ def indice_conv_backward(features: torch.Tensor,
     for i, nhot in enumerate(indice_pair_num_cpu):
         if subm and i == kv_center:
             continue
-        if subm and i > kv_center:
-            nhot = indice_pair_num_cpu[kv - i - 1]
         if nhot <= 0:
             continue
         beta = 1.0 if inited else 0.0
@@ -1678,7 +1871,10 @@ def implicit_gemm_backward(features: torch.Tensor,
                            mask_width: int,
                            is_subm: bool,
                            timer: CUDAKernelTimer = CUDAKernelTimer(False),
-                           fp32_accum: Optional[bool] = None):
+                           fp32_accum: Optional[bool] = None,
+                           dout_rest: Optional[torch.Tensor] = None):
+    """dout_rest: repeated_rows_rest_sum of out_bp, for a submanifold convolution whose rows
+    repeat voxels."""
     # print(out_bp.mean(), out_bp.max(), out_bp.min())
     if features.dtype == torch.int8 or features.dtype == torch.qint8:
         raise NotImplementedError("work in progress")
@@ -1729,17 +1925,29 @@ def implicit_gemm_backward(features: torch.Tensor,
         if fp32_accum is None:
             fp32_accum = False
         arch = get_arch()
-
+        dout_rest_tv = tv.Tensor()
+        pair_mask_rest_splits_tv: List[tv.Tensor] = []
+        if dout_rest is not None:
+            assert is_subm, "dout_rest is defined for submanifold convolution only"
+            above_centre = offsets_above_centre_mask(int(np.prod(filters.shape[1:-1])), features.device)
+            pair_mask_rest_splits = [m & above_centre for m in pair_mask_fwd_splits]
+            pair_mask_rest_splits_tv = [torch_tensor_to_tv(m) for m in pair_mask_rest_splits]
+            dout_rest = dout_rest.contiguous()
+            dout_rest_tv = torch_tensor_to_tv(dout_rest)
         ConvGemmOps.implicit_gemm_backward(
             alloc, CONV_CPP, features_tv, filters_tv, out_bp_tv, pair_fwd_tv,
             pair_bwd_tv, pair_mask_fwd_splits_tv, pair_mask_bwd_splits_tv,
             mask_argsort_fwd_splits_tv, mask_argsort_bwd_splits_tv,
             mask_output_fwd_tv, mask_tv, arch, mask_width, is_subm, stream,
             timer_cpp, auto_fp32_accum, fp32_accum,
-            use_tf32=constants.SPCONV_ALLOW_TF32)
+            use_tf32=constants.SPCONV_ALLOW_TF32,
+            dout_rest=dout_rest_tv,
+            pair_mask_rest_splits=pair_mask_rest_splits_tv)
         din = alloc.allocated[AllocKeys.DIn]
         dfilters = alloc.allocated[AllocKeys.DFilters]
         return din, dfilters
+    if dout_rest is not None:
+        raise NotImplementedError("the repeated-row gradient correction needs the C++ backward (SPCONV_CPP_GEMM)")
 
     # here filters is KRSC
     filters_shape = filters.shape
@@ -1939,7 +2147,6 @@ def indice_maxpool(features: torch.Tensor, indice_pairs: torch.Tensor,
 def indice_maxpool_backward(features, out_features, out_bp, indice_pairs,
                             indice_pair_num):
     out_channel = features.shape[-1]
-    din = torch.zeros_like(features)
     is_cpu = not features.is_cuda
     stream = 0
     if not is_cpu:
@@ -1949,6 +2156,8 @@ def indice_maxpool_backward(features, out_features, out_bp, indice_pairs,
         out_bp = out_bp.contiguous()
     if not features.is_contiguous():
         features = features.contiguous()
+    # after the copy: zeros_like keeps a dense layout's strides, the kernel writes rows
+    din = torch.zeros_like(features)
 
     out_features_tv = torch_tensor_to_tv(out_features)
     features_tv = torch_tensor_to_tv(features)
@@ -2011,12 +2220,13 @@ def indice_maxpool_implicit_gemm_backward(features, out_features, out_bp,
     # torch.cuda.synchronize()
     # t = time.time()
     out_channel = features.shape[-1]
-    din = torch.zeros_like(features)
     assert features.is_cuda
     if not out_bp.is_contiguous():
         out_bp = out_bp.contiguous()
     if not features.is_contiguous():
         features = features.contiguous()
+    # after the copy: zeros_like keeps a dense layout's strides, the kernel writes rows
+    din = torch.zeros_like(features)
 
     stream = get_current_stream()
     out_features_tv = torch_tensor_to_tv(out_features)

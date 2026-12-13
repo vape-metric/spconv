@@ -287,10 +287,10 @@ class IndiceMaxPool(pccm.Class):
                 T sum_val = T(0);
                 for (int k = 0; k < RS; ++k){{
                     out_idx = indices_ptr[0];
-                    bool valid = out_idx != -1;
-                    T dout = valid ? dout_features[out_idx * num_features + j] : T(0);
-                    int count = valid ? count_out[out_idx] : T(0);
-                    sum_val += dout * T(count);
+                    // the output is the mean of its count inputs, so each input gets dout / count
+                    if (out_idx != -1){{
+                        sum_val += dout_features[out_idx * num_features + j] / T(count_out[out_idx]);
+                    }}
                     indices_ptr += num_indices;
                 }}
                 din_ptr[j] = sum_val;

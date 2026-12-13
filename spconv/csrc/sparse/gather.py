@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import pccm
-from cumm.common import TensorView, GemmDTypes
+from cumm.common import TensorView, GemmDTypes, TensorViewKernel, GemmBasic
 from cumm.constants import CUMM_CPU_ONLY_BUILD
 from spconv.csrc.sparse.cpu_core import OMPLib
 from typing import List
@@ -82,5 +82,72 @@ class GatherCPU(pccm.Class):
                 }}
             }});
         }});
+        """)
+        return code
+
+
+class RepeatedRowSum(pccm.Class):
+    """Per voxel that several rows share: the sum of the values of its rows other than the
+    representative, written at the representative row. The voxels come in CSR form with the
+    rows of a voxel ascending, so the first row of every segment is its representative (the
+    smallest row index, the one the pair tables name). Every sum runs in a fixed order."""
+    def __init__(self):
+        super().__init__()
+        self.add_dependency(TensorViewKernel, TensorView, GemmBasic)
+
+    @pccm.cuda.cuda_global_function
+    def rest_sum_kernel(self):
+        code = pccm.FunctionCode()
+        code.targ("T")
+        code.targ("TAcc")
+        code.arg("out", "T*")
+        code.arg("values", "const T*")
+        code.arg("rows", "const int*")
+        code.arg("offsets", "const int*")
+        code.arg("num_segments", "int")
+        code.arg("num_features", "int")
+        code.raw(f"""
+        for (int i : tv::KernelLoopX<int>(num_segments * num_features)) {{
+            int segment = i / num_features;
+            int feature = i % num_features;
+            int begin = offsets[segment];
+            int end = offsets[segment + 1];
+            TAcc acc = TAcc(0);
+            for (int j = begin + 1; j < end; ++j) {{
+                acc += TAcc(values[rows[j] * num_features + feature]);
+            }}
+            out[rows[begin] * num_features + feature] = T(acc);
+        }}
+        """)
+        return code
+
+    @pccm.cuda.static_function
+    def rest_sum(self):
+        code = pccm.FunctionCode()
+        code.arg("out", "tv::Tensor")
+        code.arg("values", "tv::Tensor")
+        code.arg("rows", "tv::Tensor")
+        code.arg("offsets", "tv::Tensor")
+        code.arg("stream", "std::uintptr_t", "0")
+        code.raw(f"""
+        TV_ASSERT_RT_ERR(out.ndim() == 2 && values.ndim() == 2, "out and values must be [rows, features]");
+        TV_ASSERT_RT_ERR(out.dim(0) == values.dim(0) && out.dim(1) == values.dim(1), "out and values must have the same shape");
+        TV_ASSERT_RT_ERR(out.dtype() == values.dtype(), "out and values must have the same dtype");
+        TV_ASSERT_RT_ERR(rows.dtype() == tv::int32 && offsets.dtype() == tv::int32, "rows and offsets must be int32");
+        TV_ASSERT_RT_ERR(rows.ndim() == 1 && offsets.ndim() == 1 && offsets.dim(0) >= 1, "offsets must be [segments + 1]");
+        int num_segments = offsets.dim(0) - 1;
+        int num_features = values.dim(1);
+        if (num_segments == 0 || num_features == 0){{
+            return;
+        }}
+        auto custream = reinterpret_cast<cudaStream_t>(stream);
+        tv::cuda::Launch launcher(int64_t(num_segments) * num_features, custream);
+        tv::dispatch<float, double, tv::half_t, tv::bfloat16_t>(values.dtype(), [&](auto I){{
+            using T = TV_DECLTYPE(I);
+            using TAcc = std::conditional_t<std::is_same<T, double>::value, double, float>;
+            launcher(rest_sum_kernel<T, TAcc>, out.data_ptr<T>(), values.data_ptr<const T>(),
+                rows.data_ptr<const int>(), offsets.data_ptr<const int>(), num_segments, num_features);
+        }});
+        TV_CHECK_CUDA_ERR_V2("repeated row sum failed");
         """)
         return code

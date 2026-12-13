@@ -68,9 +68,11 @@ class HashTable:
         """insert hash table by keys and values
         if values is None, only key is inserted, the value is undefined.
         """
+        keys = keys.contiguous()  # the table reads keys and values as dense arrays
         keys_tv = torch_tensor_to_tv(keys)
         values_tv = tv.Tensor()
         if values is not None:
+            values = values.contiguous()
             values_tv = torch_tensor_to_tv(values)
         stream = 0
         if not self.is_cpu:
@@ -82,22 +84,28 @@ class HashTable:
         """query value by keys, if values is not None, create a new one.
         return values and a uint8 tensor that whether query fail.
         """
+        keys = keys.contiguous()  # the table reads and writes dense arrays
         keys_tv = torch_tensor_to_tv(keys)
         if values is None:
             values = torch.empty([keys.shape[0]], dtype=self.value_dtype, device=keys.device)
-        values_tv = torch_tensor_to_tv(values)
+        dense_values = values.contiguous()
+        values_tv = torch_tensor_to_tv(dense_values)
         stream = 0
         if not self.is_cpu:
             stream = get_current_stream()
         is_empty = torch.empty([keys.shape[0]], dtype=torch.uint8, device=keys.device)
         is_empty_tv = torch_tensor_to_tv(is_empty)
         self._table.query(keys_tv, values_tv, is_empty_tv, stream)
+        if dense_values is not values:
+            values[:] = dense_values
         return values, is_empty > 0
 
     def insert_exist_keys(self, keys: torch.Tensor, values: torch.Tensor):
         """insert kv that k exists in table. return a uint8 tensor that
         whether insert fail.
         """
+        keys = keys.contiguous()  # the table reads keys and values as dense arrays
+        values = values.contiguous()
         keys_tv = torch_tensor_to_tv(keys)
         values_tv = torch_tensor_to_tv(values)
         stream = 0
